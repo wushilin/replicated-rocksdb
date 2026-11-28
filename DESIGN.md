@@ -765,6 +765,7 @@ pub struct SlaveConfig {
     pub on_log_gap: GapPolicy,               // Rebootstrap (default) | Halt
     pub reconnect: Backoff,                  // default 100 ms → 30 s, ×2, full jitter
     pub fetch: FetchConfig,                  // { min_batch_bytes: 0, max_wait: 100 ms, max_batch_bytes: 1 MiB }
+    pub receive_message_bytes_floor: usize,    // 64 MiB, per message
                                              // 0 = real-time push; larger = batch like Kafka fetch.min.bytes
     pub heartbeat: Duration,                 // when serving downstream; default 5 s
     pub connect_timeout: Duration,           // default 5 s
@@ -952,7 +953,7 @@ Fully specified in **[PROTOCOL.md](PROTOCOL.md)**: transport and metadata, the h
 
 - Every call carries `x-rrdb-protocol-version`, `x-rrdb-node-id` and, with token auth, `authorization`.
 - Failures carry a gRPC status plus `google.rpc.ErrorInfo { domain: "rrdb.replication.v1", reason }`.
-- The client sets the Tail decode limit to `max(max_entry_bytes, max_batch_bytes) + 64 KiB` (`max_entry_bytes` from the handshake) and the Bootstrap decode limit to `max(max_entry_bytes, 16 MiB) + 64 KiB`; servers keep `bootstrap_chunk_bytes` at most 16 MiB. Only the master enforces the size limit; downstream nodes accept what arrives.
+- The client computes its Tail and Bootstrap decode limits from `max(max_entry_bytes, max_batch_bytes) + 64 KiB` and `max(max_entry_bytes, 16 MiB) + 64 KiB`, respectively. It raises both limits and the verification decode limit to at least `receive_message_bytes_floor` (default 64 MiB). The advertised `max_entry_bytes` limits new master writes. Replicas can receive older, larger data that fits their receive limit. Servers keep `bootstrap_chunk_bytes` at most 16 MiB.
 - A Tail stream with no message for `3 × heartbeat` is cancelled and reconnected; one that ends without a status is treated the same way.
 
 ## 18. Defaults

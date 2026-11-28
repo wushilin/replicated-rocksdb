@@ -243,7 +243,8 @@ impl UpstreamSession {
         mode: VerifyMode,
         bound: Duration,
     ) -> Result<UpstreamSession> {
-        let limit = decode_limit(inner.max_entry_bytes.load(Ordering::SeqCst));
+        let limit = decode_limit(inner.max_entry_bytes.load(Ordering::SeqCst))
+            .max(inner.cfg.receive_message_bytes_floor);
         let mut client = client.clone().max_decoding_message_size(limit);
         let req = pb::VerifyBeginRequest {
             client_id: inner.cfg.identifier.clone(),

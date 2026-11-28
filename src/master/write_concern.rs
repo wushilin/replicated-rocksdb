@@ -19,9 +19,16 @@ impl Inner {
 
     /// In-sync replicas of the current epoch, and how many of them acknowledged `seq`.
     fn in_sync(&self, seq: Seq) -> (usize, usize) {
-        let acks = self
-            .replicas
-            .acks(self.identity().epoch, self.replica_lag_time_max());
+        let require_verified = self
+            .cfg
+            .serve
+            .as_ref()
+            .is_some_and(|serve| serve.limits.require_verified_replica_ids);
+        let acks = self.replicas.acks(
+            self.identity().epoch,
+            self.replica_lag_time_max(),
+            require_verified,
+        );
         let in_sync = acks.iter().filter(|(_, ins)| *ins).count();
         let acked = acks
             .iter()

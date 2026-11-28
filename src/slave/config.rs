@@ -219,6 +219,11 @@ pub struct SlaveConfig {
     pub reconnect: Backoff,
     /// Tail fetch batching. Default: real-time push.
     pub fetch: FetchConfig,
+    /// Minimum receive limit in bytes for each Tail, Bootstrap, or verification message.
+    /// Default: 64 MiB. Raise this if historical data needs larger messages than the
+    /// current upstream size hint allows. Larger advertised or requested sizes still
+    /// raise the receive limit.
+    pub receive_message_bytes_floor: usize,
     /// A repair (DESIGN.md §12.1) that would read, fetch or delete more than this many bytes
     /// of entries, keys and envelopes falls back to a bootstrap. Default 64 MiB; must be
     /// positive.
@@ -260,6 +265,7 @@ impl SlaveConfig {
             on_log_gap: GapPolicy::default(),
             reconnect: Backoff::default(),
             fetch: FetchConfig::default(),
+            receive_message_bytes_floor: 64 << 20,
             repair_max_bytes: 64 << 20,
             sync_writes: false,
             max_group_entries: default_max_group_entries(),

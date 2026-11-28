@@ -31,9 +31,9 @@ Master(A) ──► Slave(B) ──► Slave(C)
 - **Durable by construction.** The mutation, its log entry and the position marker commit in
   one RocksDB `WriteBatch`, on the master and on every replica. A crash never leaves a
   half-applied entry, and replicas resume from their own durable position.
-- **Operator-friendly failover.** Promotion is manual and checked: the crate tells you which
-  replica is the safest candidate, refuses a promotion that would lose acknowledged data, and
-  fences a restarted old master so you never end up with two writers by accident.
+- **Operator-managed failover.** Stop or externally fence the old master before promoting a
+  replica. Checked promotion compares the peers it can reach and can proceed when peers are
+  unreachable. Reopening a stored master through `Node` checks peers before enabling writes.
 
 ## Features
 
@@ -53,6 +53,9 @@ Master(A) ──► Slave(B) ──► Slave(C)
   bandwidth efficiency (`FetchConfig`).
 - **Write concern**: optionally make writes wait for acknowledgement from N in-sync replicas
   (`WriteConcern`), with Kafka-like `NotEnoughReplicas` / `AckTimeout` semantics.
+  Set `ServeLimits::require_verified_replica_ids` to count only replicas with distinct
+  verified mTLS certificate Common Names. With the default policy, write concern trusts
+  self-reported node IDs on connections without a verified certificate identity.
 - **Read-your-writes on replicas**: `wait_for_seq(seq)` blocks until a replica has applied a write.
 - **RocksDB tuning** through a restricted `Tunable` (buffers, compression, compaction style, block size, bloom filter, sync sizes; no merge operator, compaction filter, native TTL or prefix extractor), plus a shared block cache and rate limiter on `RocksTuning`. `property` / `property_int` on `Master`, `Slave` and `Node` read RocksDB properties.
 - **Column families** created and dropped through the log, with custom comparators via a registry.
@@ -82,8 +85,9 @@ Master(A) ──► Slave(B) ──► Slave(C)
   catalogs, permission sets: low write rate, many readers, every node must see the same data.
 - **Edge and multi-region caches with a single source of truth.** Chain replicas through a
   regional relay to keep WAN traffic to one stream per region.
-- **Warm standby / disaster recovery.** Keep a replica (with write concern if you need zero
-  loss of acknowledged writes) and promote it with a checked, auditable runbook.
+- **Warm standby / disaster recovery.** Use write concern to wait for replica acknowledgements.
+  Enable `SlaveConfig::sync_writes` on those replicas if acknowledgements must survive power
+  loss. Before promotion, verify that the candidate holds the writes you need to preserve.
 - **Embedded state for a stateful service.** Give a single-leader service (scheduler,
   coordinator, metadata store) a durable, replicated local store without running an external
   database.

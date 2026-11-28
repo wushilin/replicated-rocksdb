@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use prost::Message;
 use tokio::sync::{TryAcquireError, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -160,6 +161,11 @@ fn chunk(kind: Kind) -> Result<pb::BootstrapChunk, Status> {
     Ok(pb::BootstrapChunk { kind: Some(kind) })
 }
 
+// Both the Records variant and each repeated Record use a one-byte tag.
+fn framed_len(len: usize) -> usize {
+    1 + prost::length_delimiter_len(len) + len
+}
+
 impl Job {
     /// Runs on a blocking thread and consumes the job: the snapshot and the guard are dropped
     /// when it returns. Returns a sender and the status the stream must still end with, if
@@ -223,8 +229,13 @@ impl Job {
                     return (out, Some(store_status(e)));
                 }
             };
-            let mut records = Vec::new();
-            let mut size = 0usize;
+            let new_chunk = || pb::BootstrapRecords {
+                cf: cf.spec.name.clone(),
+                records: Vec::new(),
+            };
+            let mut records = new_chunk();
+            let empty_size = records.encoded_len();
+            let mut size = empty_size;
             for item in iter {
                 if state.is_shutting_down() {
                     return (
@@ -251,25 +262,25 @@ impl Job {
                     }
                 };
                 digest.record(&key, &envelope);
-                size += key.len() + envelope.len();
-                records.push(pb::Record {
+                let record = pb::Record {
                     key: key.into_vec(),
                     envelope: envelope.into_vec(),
-                });
-                if size >= chunk_bytes {
-                    let msg = pb::BootstrapRecords {
-                        cf: cf.spec.name.clone(),
-                        records: std::mem::take(&mut records),
-                    };
-                    send!(chunk(Kind::Records(msg)));
-                    size = 0;
+                };
+                let record_size = framed_len(record.encoded_len());
+                if !records.records.is_empty() && framed_len(size + record_size) > chunk_bytes {
+                    send!(chunk(Kind::Records(std::mem::replace(&mut records, new_chunk()))));
+                    size = empty_size;
+                }
+                size += record_size;
+                records.records.push(record);
+                // A single large record is sent alone, as it cannot be split.
+                if framed_len(size) >= chunk_bytes {
+                    send!(chunk(Kind::Records(std::mem::replace(&mut records, new_chunk()))));
+                    size = empty_size;
                 }
             }
-            if !records.is_empty() {
-                send!(chunk(Kind::Records(pb::BootstrapRecords {
-                    cf: cf.spec.name.clone(),
-                    records
-                })));
+            if !records.records.is_empty() {
+                send!(chunk(Kind::Records(records)));
             }
         }
         let (record_count, digest) = digest.finish_bootstrap(meta.last_seq);
