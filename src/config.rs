@@ -262,7 +262,8 @@ impl TlsClientConfig {
 pub struct ServeLimits {
     pub max_concurrent_bootstraps: usize,
     pub max_verify_sessions: usize,
-    /// Soft size of one `BootstrapRecords` message. At most [`MAX_BOOTSTRAP_CHUNK_BYTES`].
+    /// Soft encoded size of a bootstrap records chunk. A single record may exceed it.
+    /// At most [`MAX_BOOTSTRAP_CHUNK_BYTES`].
     pub bootstrap_chunk_bytes: usize,
     pub bootstrap_lease_ttl: Duration,
     pub verify_session_timeout: Duration,
@@ -277,6 +278,10 @@ pub struct ServeLimits {
     pub max_tail_batch_bytes: usize,
     /// A replica counts as in sync only if it was fully caught up within this long.
     pub replica_lag_time_max: Duration,
+    /// Count only replicas with a verified mTLS subject CN toward write concern.
+    /// Give each replica a distinct CN. Default: false, which also counts replicas
+    /// identified by their self-reported node ID.
+    pub require_verified_replica_ids: bool,
 }
 
 /// Upper bound for `bootstrap_chunk_bytes`; clients size their Bootstrap decode limit with it.
@@ -294,6 +299,7 @@ impl Default for ServeLimits {
             auth_failure_window: Duration::from_secs(60),
             max_tail_batch_bytes: 4 << 20,
             replica_lag_time_max: Duration::from_secs(10),
+            require_verified_replica_ids: false,
         }
     }
 }
@@ -383,6 +389,16 @@ impl ServeConfig {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.authenticator.validate()?;
+        if self.limits.require_verified_replica_ids
+            && self
+                .tls
+                .as_ref()
+                .is_none_or(|tls| tls.client_ca_pem.is_none())
+        {
+            return Err(Error::Config(
+                "require_verified_replica_ids requires TLS with a client CA".into(),
+            ));
+        }
         if self.secure.is_some() && self.tls.is_some() {
             return Err(Error::Config(
                 "serve.secure and serve.tls are alternatives; configure only one".into(),

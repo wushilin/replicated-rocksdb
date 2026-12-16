@@ -301,7 +301,9 @@ impl Problem {
             UpstreamErrorKind::NotReplicationService
         } else if source.is_some_and(crate::admin::is_tls_rejection) {
             UpstreamErrorKind::Tls
-        } else if transport && s.message().starts_with("h2 protocol error") {
+        } else if (transport || s.code() == Code::Internal)
+            && s.message().starts_with("h2 protocol error")
+        {
             UpstreamErrorKind::NotReplicationService
         } else if transport {
             UpstreamErrorKind::Unreachable

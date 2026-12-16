@@ -113,7 +113,8 @@ A token MUST consist only of characters allowed by `b64token` in [RFC 6750] §2.
 
 - The server authenticates **each call** on its own. There is no session state, and a successful `Handshake` does not authorise later calls.
 - Token comparison MUST run in constant time. A server MAY accept several tokens at once so they can be rotated.
-- With mutual TLS, the peer's identity is taken from the client certificate. Otherwise `x-rrdb-node-id` is only a label for logs and status. It MUST NOT be used as the sole basis for authorisation.
+- With mutual TLS, the peer's verified identity is taken from the client certificate. Otherwise `x-rrdb-node-id` is a self-asserted label. It MUST NOT be used as the sole basis for authorisation.
+- Write concern counts distinct peer identities. With `require_verified_replica_ids` enabled, only verified client certificate Common Names count. Otherwise, authenticated connections without a verified certificate identity are counted by their claimed node ID and must be trusted to report it accurately. The database UUID identifies the replicated database and is shared by its replicas.
 - A server SHOULD authorise per RPC. `Bootstrap` and `VerifyRange` with `ListRange` expose every key, and `Bootstrap` and `VerifyRange` with `FetchKeys` or `FetchRange` expose every value. The method being called is available to the server's authenticator.
 - `Status` exposes node ids, positions and epoch histories, but no keys or values.
 - Failures: missing or invalid credentials → `UNAUTHENTICATED`. Valid credentials that are not allowed this RPC → `PERMISSION_DENIED`. The server MUST NOT say which part of the credentials was wrong.
@@ -289,7 +290,7 @@ rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
 | `cf_specs` | The server's current CFs. Informational only. |
 | `first_retained_seq`, `last_seq` | The server's log window. |
 | `origin_last_seq` | The highest master seq the server knows of. On the master it equals `last_seq`. |
-| `max_entry_bytes` | The master's maximum encoded `LogEntry` size, forwarded down the chain. |
+| `max_entry_bytes` | The master's current encoded `LogEntry` write limit, forwarded down the chain as a sizing hint. Historical entries and snapshot records can be larger. |
 | `heartbeat_ms` | The interval at which the server sends Tail heartbeats. |
 
 ### 6.3 Decision table
@@ -518,7 +519,7 @@ message BootstrapFooter  { uint64 record_count = 1; bytes digest = 2; }   // dig
 Ordering and size:
 
 - CFs are sent in `cf_specs` order, and the records of one CF are contiguous. Within a CF, keys are in strictly ascending comparator order.
-- A `BootstrapRecords` message SHOULD be about `bootstrap_chunk_bytes` (RECOMMENDED: 1 MiB) and MUST contain at least one record. A single record may make it larger.
+- A records chunk MUST contain at least one record. Its encoded `BootstrapChunk` size SHOULD stay within `bootstrap_chunk_bytes` (RECOMMENDED: 1 MiB). A record that exceeds the target is sent by itself.
 - Every user key in the snapshot is sent, including expired values that have not been deleted yet (§5.3).
 - `record_count` is the total number of records. `digest` is the bootstrap digest (§5.4).
 
@@ -694,7 +695,7 @@ A failed bootstrap (bad footer, lost connection) also returns to `Connecting` th
 - If no `TailMessage` arrives for `3 × heartbeat_ms`, the client MUST cancel the stream and reconnect.
 - A Tail stream that ends cleanly (end of stream without a status) MUST be treated like a lost connection: back off and handshake again. It never means that the server has nothing more to send.
 - Reconnect backoff SHOULD be exponential with full jitter (RECOMMENDED: initial 100 ms, factor 2, maximum 30 s), reset after 60 s of successful streaming.
-- The client sets its maximum decode size for `Tail` to `max(max_entry_bytes, max_batch_bytes) + 64 KiB`, and for `Bootstrap` to `max(max_entry_bytes, 16 MiB) + 64 KiB`. The client does not know the server's `bootstrap_chunk_bytes`, so servers MUST keep it at most 16 MiB.
+- The client sizes its receive limit for `Tail` from `max(max_entry_bytes, max_batch_bytes) + 64 KiB` and for `Bootstrap` from `max(max_entry_bytes, 16 MiB) + 64 KiB`. Both limits are raised to at least the client's `receive_message_bytes_floor` (default 64 MiB). The floor allows a client to receive historical data larger than the current sizing hints. Set it above the largest encoded historical message when needed. The client does not know the server's `bootstrap_chunk_bytes`, so servers MUST keep it at most 16 MiB.
 
 ## 12. Timing and limits
 
@@ -722,7 +723,7 @@ A failed bootstrap (bad footer, lost connection) also returns to `Connecting` th
 | HTTP/2 keepalive | client | 30 s interval, 10 s timeout |
 | Reconnect backoff | client | 100 ms → 30 s, ×2, full jitter |
 
-Only the master enforces `max_entry_bytes`, at write time. Replicas accept and forward whatever the master committed.
+Only the master enforces `max_entry_bytes`, at write time. Replicas accept and forward entries that fit their message receive limits.
 
 ## 13. Security considerations
 

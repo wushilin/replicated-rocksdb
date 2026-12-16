@@ -13,6 +13,32 @@ use support::{
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_large_values_replicate_after_the_master_lowers_its_write_limit() {
+    let c = Cluster::new();
+    let mut cfg = c.master_config("a");
+    cfg.max_entry_bytes = 20 << 20;
+    let m = replicated_rocksdb::Master::open(cfg.clone()).await.unwrap();
+    m.create_cf(CfSpec::new("c")).unwrap();
+    let (replica_cfg, listener) = c.slave_config("b", m.serve_addr().unwrap());
+    let b = Slave::open(replica_cfg.clone()).await.unwrap();
+    b.wait_for_seq(m.last_seq(), WAIT).await.unwrap();
+    b.shutdown().await.unwrap();
+
+    let value = vec![42; 17 << 20];
+    let seq = m.put("c", b"large", &value).unwrap();
+    cfg.max_entry_bytes = 1 << 20;
+    let m = c.restart_master(m, cfg).await;
+    let b = Slave::open(replica_cfg).await.unwrap();
+    let (fresh, _) = c.slave("fresh", m.serve_addr().unwrap()).await;
+    b.wait_for_seq(seq, WAIT).await.unwrap();
+    fresh.wait_for_seq(seq, WAIT).await.unwrap();
+
+    assert_eq!(listener.bootstraps(), 1, "the existing replica resumed via Tail");
+    assert_eq!(b.get("c", b"large").unwrap().as_deref(), Some(value.as_slice()));
+    assert_eq!(fresh.get("c", b"large").unwrap(), Some(value));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slave_bootstraps_then_tails_every_kind_of_write() {
     let c = Cluster::new();
     let m = c.master("a").await;
