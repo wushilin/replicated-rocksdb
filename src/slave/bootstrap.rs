@@ -282,7 +282,7 @@ pub(crate) async fn install(
                     target_seq: s,
                     records: count,
                 });
-                if failpoint::fire("slave-bootstrap-after-chunk") {
+                if failpoint::fire_async("slave-bootstrap-after-chunk").await {
                     // Emulated stall mid-bootstrap: freeze until the test kills the node or
                     // repoints it.
                     unless_repointed(inner, generation, std::future::pending::<()>()).await?;

@@ -42,6 +42,10 @@
 
 /// True when the named point is configured to fire (`return`). A `pause` action blocks the
 /// calling thread until the point is removed, then returns false.
+///
+/// Never call this from async code at a point a test may block (`pause`, or a callback that
+/// waits): it would park a runtime worker, and once every worker of the test's runtime is
+/// parked nothing can release them. Use [`fire_async`] or [`pause`] there.
 #[cfg(feature = "failpoints")]
 pub(crate) fn fire(name: &str) -> bool {
     fail::eval(name, |_| ()).is_some()
