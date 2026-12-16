@@ -54,6 +54,15 @@ pub(crate) fn parse_index_key(raw: &[u8]) -> Result<IndexEntry> {
 impl Store {
     pub(crate) fn add_ttl_index(&self, batch: &mut WriteBatch, ops: &[Op]) -> Result<()> {
         let cf = self.cf(CF_TTL_INDEX);
+        for k in self.ttl_index_keys(ops)? {
+            batch.put_cf(&cf, k, []);
+        }
+        Ok(())
+    }
+
+    /// The `__ttl_index` keys `ops` need: one per `Put` with an expiry.
+    pub(crate) fn ttl_index_keys(&self, ops: &[Op]) -> Result<Vec<Vec<u8>>> {
+        let mut keys = Vec::new();
         for op in ops {
             if let Op::Put {
                 cf: name,
@@ -63,10 +72,10 @@ impl Store {
             } = op
             {
                 let phys = self.live_cf(name)?;
-                batch.put_cf(&cf, index_key(*at, &phys.entry, key), []);
+                keys.push(index_key(*at, &phys.entry, key));
             }
         }
-        Ok(())
+        Ok(keys)
     }
 
     /// Up to `limit` index entries with `expire_at <= now_ms`, oldest first. With `after`, the

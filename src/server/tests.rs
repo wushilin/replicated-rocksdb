@@ -494,6 +494,25 @@ async fn read_bootstrap(
 }
 
 #[tokio::test]
+async fn bootstrap_sends_a_near_limit_record_in_its_own_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (m, _) = serving_master(dir.path(), |_| {}).await;
+    m.create_cf(CfSpec::new("c")).unwrap();
+    m.put("c", b"a", &vec![0; 512 << 10]).unwrap();
+    m.put("c", b"b", &vec![0; (16 << 20) - 1024]).unwrap();
+
+    let mut c = client(m.serve_addr().unwrap(), "b")
+        .max_decoding_message_size((16 << 20) + crate::net::DECODE_SLACK);
+    let (_, chunks, footer) = read_bootstrap(&mut c).await;
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].records.len(), 1);
+    assert_eq!(chunks[0].records[0].key.as_slice(), b"a");
+    assert_eq!(chunks[1].records.len(), 1);
+    assert_eq!(chunks[1].records[0].key.as_slice(), b"b");
+    assert_eq!(footer.record_count, 2);
+}
+
+#[tokio::test]
 async fn bootstrap_streams_a_consistent_snapshot_with_a_valid_digest() {
     let dir = tempfile::tempdir().unwrap();
     let (m, clock) = serving_master(dir.path(), |cfg| {
@@ -669,6 +688,8 @@ async fn shutdown_with_unread_streams_releases_the_database() {
     // A Tail that never sends `start`: its handler holds the source while it waits. It is
     // opened first, while nothing else holds the source: a Tail producer also clones the
     // source for each blocking log read, so with streams open the count is not quiescent.
+    // The write threads may still hold the source for a moment after the last `put` returned.
+    m.wait_pipeline_released().await;
     let base = Arc::strong_count(&m.log_source());
     let (_silent_tx, silent_rx) = tokio::sync::mpsc::channel::<pb::TailClientMessage>(1);
     let mut c2 = c.clone();

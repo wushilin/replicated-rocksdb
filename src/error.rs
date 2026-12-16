@@ -17,6 +17,10 @@ pub enum Error {
     /// A `Batch` with no operations cannot be committed.
     #[error("batch is empty")]
     EmptyBatch,
+    /// A [`Precondition`](crate::Precondition) of `Master::write_if` did not hold: the key
+    /// changed since it was read. Nothing was written and no seq was consumed. Re-read and retry.
+    #[error("conflict: {cf}/{key:?} changed since it was read")]
+    Conflict { cf: String, key: Vec<u8> },
     /// `delete_range` needs `start` to sort strictly before `end` under the CF comparator.
     #[error("invalid range: start must sort strictly before end")]
     InvalidRange,
@@ -45,6 +49,12 @@ pub enum Error {
     /// A write failed with unknown durability, so further writes are refused to avoid reusing seqs.
     #[error("the writer is fenced after a failed write; reopen the database")]
     WriterFenced,
+    /// The commit that would have made a write durable failed (disk full, an I/O error): the
+    /// writer is fenced, and every write handed out by a `*_nowait` call and not yet
+    /// confirmed is unconfirmed. Whether it reached the disk is unknown; after a reopen its
+    /// seq may belong to another entry. The text is the underlying error.
+    #[error("the commit failed ({0}); the writer is fenced and unconfirmed writes may be lost")]
+    CommitFailed(String),
     #[error("invalid configuration: {0}")]
     Config(String),
     /// An operation did not finish within its deadline.

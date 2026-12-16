@@ -229,6 +229,63 @@ pub(crate) enum BatchOp {
     },
 }
 
+/// A check [`Master::write_if`](crate::Master::write_if) makes under the writer lock before
+/// it commits: the key's current `write_seq` (as in [`ValueMeta`]) must still be the one
+/// you read, or the key must still be absent (`None`; expired counts as absent). `write_seq`
+/// is the seq of the entry that wrote the value, so any later write to the key changes it,
+/// including a delete followed by a re-create.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Precondition {
+    pub(crate) cf: String,
+    pub(crate) key: Vec<u8>,
+    pub(crate) write_seq: Option<Seq>,
+}
+
+impl Precondition {
+    /// `key` must still have `write_seq` (`None`: must still be absent).
+    pub fn unchanged(cf: &str, key: &[u8], write_seq: Option<Seq>) -> Self {
+        Precondition {
+            cf: cf.into(),
+            key: key.into(),
+            write_seq,
+        }
+    }
+}
+
+/// How [`Master::update`](crate::Master::update) retries after a [`Conflict`](crate::Error::Conflict):
+/// up to `max_attempts` tries in all, sleeping a random time (full jitter) up to
+/// `min(max_backoff, base * 2^attempt)` between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    pub max_attempts: u32,
+    pub base: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Retry {
+            max_attempts: 20,
+            base: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(100),
+        }
+    }
+}
+
+/// What [`Master::update`](crate::Master::update) does with a key. Whatever the choice, the
+/// log receives one ordinary absolute op, or nothing for [`Skip`](Self::Skip).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Update {
+    /// Write nothing: no entry is logged and no seq is consumed.
+    Skip,
+    /// Put this value with no expiry, as [`Master::put`](crate::Master::put) does.
+    Put(Vec<u8>),
+    /// Put this value, expiring `ttl` after the commit time.
+    PutWithTtl(Vec<u8>, Duration),
+    /// Delete the key.
+    Delete,
+}
+
 /// Several data operations committed as one log entry. May span CFs; must not be empty.
 #[derive(Clone, Debug, Default)]
 pub struct Batch {

@@ -572,16 +572,26 @@ async fn write(State(app): AppState, Json(req): Json<WriteReq>) -> Json<Value> {
                 format!("{what} committed atomically as ONE entry, seq {seq}")
             }
         } else {
+            // Each item is its own entry, but nobody waits for a disk in between: the seqs
+            // come back at once and one wait for the last covers all of them, so a burst
+            // shares a few fsyncs instead of paying one each.
             let mut first = None;
             let mut last = 0;
+            let mut newest = None;
             for item in &items {
                 let mut batch = Batch::new();
                 add(&mut batch, item)?;
-                last = m
+                let pending = m
                     .node
-                    .write_with(batch, concern)
+                    .write_nowait(batch)
                     .map_err(|e| fail(&format!("{} {}", item.op, item.key), e))?;
+                last = pending.seq();
                 first.get_or_insert(last);
+                newest = Some(pending);
+            }
+            // Entries become durable in order: waiting for the last one waits for all.
+            if let Some(newest) = newest {
+                newest.wait_with(concern).map_err(|e| fail(&what, e))?;
             }
             format!(
                 "{what} committed as {} separate entries, seq {}..={last}",

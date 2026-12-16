@@ -152,16 +152,40 @@ lock(writer)
 unlock
 ```
 
+Every write goes through **group commit** (§5.0): the sequence above runs once per group, not once per write.
+
 - A failed validation logs nothing and consumes no seq. Errors: `EmptyBatch`, `NoSuchCf`, `InvalidRange`, `EntryTooLarge`.
 - **The master always fsyncs and this is not configurable.** If the master lost acknowledged entries that slaves had already received, it would reuse those seqs for different writes, and the replicas would diverge. The handshake rejects a slave that is ahead of the master (`DIVERGED`) as a backstop, but fsync is the primary guarantee.
-- If `db.write` fails, the in-memory `last_seq` is not advanced and the master reports the error. An fsync failure is treated as fatal: the master stops accepting writes until it is reopened, because the durability of the batch is unknown.
-- Writes are synchronous (`fn`, not `async fn`). The write rate is low, and callers in async code can use `spawn_blocking`.
+- If `db.write` fails, the in-memory `last_seq` is not advanced and every writer in the group gets an error. An fsync failure is treated as fatal: the master stops accepting writes until it is reopened, because the durability of the batch is unknown.
+- `put`, `write` and the other write methods are synchronous (`fn`, not `async fn`): they block until their group is committed, so async callers use `spawn_blocking`. `Master::update` is `async` and awaits the group instead.
 
-### 5.1 Read-modify-write is the application's responsibility
+### 5.0 Group commit and pipelined writes (always on)
 
-The crate provides **no** read-modify-write primitive: no `update`, no compare-and-set, no merge. The writer lock serialises individual write calls only. **Between your `get` and your `put`, another writer can change the key, and that change will be lost.**
+Concurrent writers share one fsync, and a writer may have its seq **before** that fsync. A writer queues a request (its ops, its preconditions, the write concern's `min_insync_replicas`, and whether it wants only the seq) and a write goes through two stages on two threads:
 
-If an application derives a new value from an old one (counters, append-to-list, "insert if absent", and so on), it must hold **its own lock** around the whole read → compute → write sequence:
+1. **Preparer** (`rrdb-committer`). Takes the writer lock for a short round, never across a disk operation. For each queued request, in order: checks the preconditions, builds the ops, builds the entry with the next seq, validates it (size, structure, column family, range; `Store::validate_ops`), checks the in-sync replicas, and queues the entry for the flusher. Everything that can refuse an entry runs here, **before the seq is handed out**: a refused request fails alone and consumes no seq, so the log never has a gap.
+2. **Flusher** (`rrdb-flusher`). Takes the queued entries (bounded), builds one `WriteBatch`, commits it with a single fsync, publishes the last seq once (`seq_tx`), and only then wakes the waiters. While it waits for the disk the preparer keeps handing out seqs, so entries pile up behind one fsync and the next group is large. It can fail only on the disk.
+
+Properties:
+
+- **Nothing is acknowledged as durable or shipped before it is durable.** `seq_tx` is advanced, and replication streams read `__changelog`, only after the fsynced write returns, and waiters are woken after that. The "master always fsyncs" rule is unchanged.
+- **`*_nowait` writes** (`Master::write_nowait`, `put_nowait`, `delete_nowait`, `write_if_nowait`, each with an `_async` twin) are answered by the preparer, when the entry is queued, with a `PendingWrite`: its `seq()` and `wait()` / `wait_async()` / `wait_with(concern)`. The entry is **provisional** until a wait succeeds: not visible to reads, not replicated, lost if the process dies first. Entries become durable in seq order, so waiting for the last handle of a burst waits for all of them. A wait returns at once for a durable seq and sleeps otherwise (it checks the published seq under the pipeline lock, which the flusher takes before it notifies), so signalling first and waiting later, or the reverse, are both fine. A handle outlives the `Master`; dropping the master (or `shutdown`) first flushes what was handed out.
+- **Failure.** If the commit fails (disk full, I/O error) the writer is fenced and every entry handed out and not yet durable, and everything queued behind it (it chains on it), fails: waiting reports `CommitFailed(cause)` (the underlying error text; the same for every waiter on a handle or its clones, since it is a function of shared state: the published seq, then the failure), and every later write is refused with `WriterFenced`. Whether such an entry reached the disk is **unknown** (a failed fsync may have written it); if it did not, a reopened master gives its seq to another entry, so callers must not treat the seq as an identity and must check by value. The log itself cannot get a gap: groups commit in order and each is all or nothing, so a crash or failure loses only a suffix. Replicas never learn of a seq before it is durable.
+- **Preconditions (§5.1) see entries that are handed out and not yet durable.** The preparer keeps an overlay of every key written by such entries (`(cf, key) -> (seq, write_seq or absent)`) and checks it before RocksDB, so two writers holding the same stamp cannot both pass. The stamp to build on is the `seq()` of the handle. A `DeleteRange` makes the next precondition on that CF wait until everything is durable and read RocksDB.
+- **CF entries commit alone** (`CreateCf`, `DropCf`), and so do the reaper and `bump_epoch`: each first waits until the flusher has committed everything handed out (`Inner::lock_writer`), then commits on top of the stored position. The preparer itself uses `lock_writer_pipelined`, which does not wait.
+- **Bounds:** `MasterConfig::max_group_entries` (default 256; the preparer runs at most four groups ahead of the flusher, a count, not bytes) and the same byte cap as the slave (`MAX_GROUP_OPS_BYTES`, 4 MiB of encoded ops; a single larger entry still commits, alone). `max_group_entries = 1` makes every write its own group (tests).
+- **Write concern is per request.** The in-sync check (§5.2) runs in the preparer, before the seq is handed out; the wait for acknowledgements happens after the commit, outside both threads, for each request's own seq (`PendingWrite::wait_with` for `*_nowait`).
+- **Lifecycle:** both threads hold only a `Weak<Inner>` and upgrade it while they work, so dropping the `Master` still releases the database. If a thread panics, the pipeline is fenced: everything queued is failed, later operations are refused with an error naming the thread, and nothing waits forever. Dropping the `Master` waits until neither thread holds the database, so the directory can be opened again as soon as the drop returns (it blocks for the pending fsyncs, also on an async thread; prefer `shutdown` there).
+
+### 5.1 Read-modify-write
+
+**`Master::write_if(batch, preconditions)`** is compare-and-set. A `Precondition` names a key and the `write_seq` the caller read (`None`: still absent). Under the writer lock, the preparer (§5.0) compares each precondition with the key's latest `write_seq`, counting entries handed out and not yet durable (expired counts as absent). If any differs the call fails with `Error::Conflict` and writes nothing: no seq, no fence. Otherwise the batch commits as one entry. Preconditions may name several keys (all or nothing). The log carries only the resulting absolute ops; replicas never see the checks, so the absolute-ops invariant and slave forwarding are unchanged. The lock is held for the checks and the commit only, so the caller computes freely between its read and the call, even across requests. `write_seq` is the seq of the writing entry, so it changes on any later write, and a delete followed by a re-create cannot match it.
+
+**`Master::update(cf, key, f)`** (and `update_with` for an explicit `Retry`) is the loop on top, and is `async`: it reads with no lock, call `f`, `write_if` with the stamp, and on `Conflict` sleep a jittered exponential backoff and start again (default 20 attempts, then `Conflict`). The backoff is `tokio::time::sleep` and the commit is awaited from the write pipeline (only a wait for replica acknowledgements uses the blocking pool), so no executor thread is held. `f` may run several times and must be pure. `Skip` writes nothing. An `AckTimeout` is returned, not retried: the entry stays committed (§5.2).
+
+There is no merge and no server-side transaction. A plain `get` followed by a plain `put` is still unprotected: **between them another writer can change the key, and that change will be lost.**
+
+The alternative to the optimistic path is an application lock around the whole sequence. If an application derives a new value from an old one (counters, append-to-list, "insert if absent", and so on), it must hold **its own lock** around the whole read → compute → write sequence:
 
 ```rust
 // Application code, not crate code.
@@ -180,7 +204,7 @@ Rules for that lock:
 
 **Interaction with TTL reaping (safe; no app action needed).** The reaper does not take the application's lock. Suppose a key expires between your `get` (which returns `None`, because expired values are hidden) and your `put`. The reaper deletes a key only if its current `expire_at` still matches the index entry, and your `put` has replaced that value. So the reaper skips it, and your new value is not deleted.
 
-The same rules are in the rustdoc for `Master::put`, `Master::write` and `Master::get`, and in the crate-level docs.
+The same rules are in the rustdoc for `Master::write_if`, `Master::update`, `Master::put`, `Master::write` and `Master::get`, and in the crate-level docs.
 
 ### 5.2 Write concern (in-sync replicas)
 
@@ -188,11 +212,11 @@ The same rules are in the rustdoc for `Master::put`, `Master::write` and `Master
 
 With `min_insync_replicas = N > 0`:
 1. Under the writer lock, after the entry is built and validated (a fenced writer, an unknown CF, an oversized entry or an invalid range report their own error first) and just before the commit: if fewer than N replicas are in sync → `Error::NotEnoughReplicas { required, in_sync }`. Nothing is written and no seq is consumed.
-2. Commit and fsync as usual (§5), then release the writer lock.
+2. Commit and fsync as usual (§5, as part of its group, §5.0), then release the writer lock.
 3. Wait, without the writer lock, until N in-sync replicas have acknowledged `seq` → `Ok(seq)`.
 4. After `ack_timeout` → `Error::AckTimeout { seq, acked, required }`. **The entry is committed on the master and keeps replicating**; the error only says that N acknowledgements were not seen in time (Kafka semantics). Retrying the write appends a second entry (a new seq) and waits again; since operations are absolute, retrying the same value leaves the same state, but recomputing it from a read (read-modify-write) may apply the change twice.
 
-Write methods stay synchronous; async callers use `spawn_blocking`. Concurrent writers pipeline: each waits for its own acknowledgements while the next commits. With `N ≥ 1`, the most advanced in-sync replica holds every acknowledged write, which is what the failover runbook (§13.1) relies on.
+Write methods stay synchronous; async callers use `spawn_blocking`. Concurrent writers pipeline: each waits for its own acknowledgements while the next group commits. With `N ≥ 1`, the most advanced in-sync replica holds every acknowledged write, which is what the failover runbook (§13.1) relies on.
 
 ## 6. Slave apply path
 
@@ -591,6 +615,50 @@ Built-in implementations:
 - The server limits the rate of failed authentications per remote address (`ServeLimits::max_auth_failures_per_minute`, default 10 within `auth_failure_window`, default 60 s). A throttled call gets `RESOURCE_EXHAUSTED` / `BUSY` without its credentials being checked: a retryable answer, so a correctly configured replica behind the same address backs off and retries instead of halting `AuthRejected`. Only a credential that was checked and failed gets `UNAUTHENTICATED`.
 - The HTTP status endpoints (§19) go through the same authorization path as the RPCs, as `Method::Status`: the same authenticator, `authorization: Bearer <token>`, the mTLS peer identity, and the same per-address failure limiter (an HTTP failure counts toward gRPC's limit and the reverse). Answers: 401 (`Unauthenticated`), 403 (`PermissionDenied`), 429 (throttled), 503 (node shutting down).
 
+### 14.1 Secure transport (cluster key, no certificates)
+
+`ServeConfig::secure` / `UpstreamConfig::secure` (module `secure`) replace TLS with a transport
+that needs no certificates: every node shares a **cluster key** (32 random bytes, 64 hex digits;
+never padded or trimmed). It is an alternative to `tls` (both set is refused), and cannot be
+combined with `http_status` (the status endpoints need plain HTTP).
+
+- **Handshake.** `Noise_NNpsk0_25519_ChaChaPoly_SHA256` (`snow`) with the cluster key as the
+  pre-shared secret. The client's first message carries, encrypted, `hello`, a random 16-byte
+  nonce and the UTC time in ms (`u64`). The server accepts it only if it decrypts under one of
+  its keys, the label is `hello`, the time is within 10 s of its clock, and the nonce was not
+  seen in the last 20 s. It answers `ack`, the same nonce and its own time; the client checks all
+  three. It then sends `confirm` as its first transport message, which the server requires before it
+  passes the connection on: a replayed hello (on another node, or after a restart emptied the nonce
+  cache) cannot produce it. Each side has then shown it holds the key, before any gRPC byte is
+  processed.
+- **Data.** Frames of `[u16 length][ChaCha20-Poly1305 message]` with per-connection keys from the
+  two ephemeral keys and the cluster key (forward secrecy: a later key leak does not open recorded
+  traffic). A bad tag, a short frame or a stream cut inside a frame is an error; a close between
+  frames is a clean end.
+- **Rotation.** Up to two keys (`MAX_CLUSTER_KEYS`). A server accepts either; a client presents the
+  first and falls back to the second. A node that holds only a dropped key reports
+  `UpstreamErrorKind::Tls` ("a different cluster key [tried k-…]").
+  The order that never locks anyone out: (1) every slave gets `[new, old]` (it presents `new`, falls
+  back to `old`, and as a server accepts both); (2) the master gets `[new]`; (3) the slaves drop `old`
+  at their leisure. A slave that is offline during step 2 still holds only `old` and must be
+  given the new key.
+- **Live reload, no restart.** `ClusterKeys` is a shared handle: a clone in a `ServeConfig` or
+  `UpstreamConfig` stays connected to the one the application kept, and `ClusterKeys::set(vec)` replaces
+  the keys of the running node for the next handshake. Removing a key also ends the connections
+  opened with it (each notices on its next read or write), so a removal revokes. An invalid list is
+  refused and changes nothing. A master therefore rotates without a restart (no new epoch).
+- **Knowing which key is used.** A key is only ever shown as its fingerprint (`k-` and 8 hex digits of a
+  one-way hash; no part of the key). Every handshake is logged at `info` (`key`, its `position` of
+  `of` configured keys, `peer`), a rejection by the client names the key it tried, a server rejection
+  lists the fingerprints the server has, `set` logs the new list, and `ClusterKeys::fingerprints()` /
+  `last_used()` expose them to the application.
+- **Not replicated.** Keys live in each node's configuration only, never in the log, so a replica
+  or a log reader learns nothing about them, and a promoted slave keeps using its own configuration.
+- **Limits.** A shared key: a node that has it can impersonate the master to the others, and a
+  leaked key is replaced cluster-wide. Clocks must agree within 10 s (use NTP). At most 256
+  handshakes are in flight per server, each limited to 5 s.
+- **Token authentication** is accepted over `secure` without `allow_plaintext_token`.
+
 ## 15. Listener
 
 ```rust
@@ -765,6 +833,7 @@ pub struct SlaveConfig {
     pub on_log_gap: GapPolicy,               // Rebootstrap (default) | Halt
     pub reconnect: Backoff,                  // default 100 ms → 30 s, ×2, full jitter
     pub fetch: FetchConfig,                  // { min_batch_bytes: 0, max_wait: 100 ms, max_batch_bytes: 1 MiB }
+    pub receive_message_bytes_floor: usize,    // 64 MiB, per message
                                              // 0 = real-time push; larger = batch like Kafka fetch.min.bytes
     pub heartbeat: Duration,                 // when serving downstream; default 5 s
     pub connect_timeout: Duration,           // default 5 s
@@ -952,7 +1021,7 @@ Fully specified in **[PROTOCOL.md](PROTOCOL.md)**: transport and metadata, the h
 
 - Every call carries `x-rrdb-protocol-version`, `x-rrdb-node-id` and, with token auth, `authorization`.
 - Failures carry a gRPC status plus `google.rpc.ErrorInfo { domain: "rrdb.replication.v1", reason }`.
-- The client sets the Tail decode limit to `max(max_entry_bytes, max_batch_bytes) + 64 KiB` (`max_entry_bytes` from the handshake) and the Bootstrap decode limit to `max(max_entry_bytes, 16 MiB) + 64 KiB`; servers keep `bootstrap_chunk_bytes` at most 16 MiB. Only the master enforces the size limit; downstream nodes accept what arrives.
+- The client computes its Tail and Bootstrap decode limits from `max(max_entry_bytes, max_batch_bytes) + 64 KiB` and `max(max_entry_bytes, 16 MiB) + 64 KiB`, respectively. It raises both limits and the verification decode limit to at least `receive_message_bytes_floor` (default 64 MiB). The advertised `max_entry_bytes` limits new master writes. Replicas can receive older, larger data that fits their receive limit. Servers keep `bootstrap_chunk_bytes` at most 16 MiB.
 - A Tail stream with no message for `3 × heartbeat` is cancelled and reconnected; one that ends without a status is treated the same way.
 
 ## 18. Defaults
@@ -1074,7 +1143,7 @@ Dependencies: `rocksdb`, `tokio`, `tonic` (tls), `prost`, `tonic-types` (ErrorIn
 
 **Decided**
 - A stored master opened through `Node` is fenced until a peer check clears it; a former master becomes a slave only through the explicit `rejoin`, which never wipes and never discards entries without `AcceptDataLoss`.
-- No `update` or compare-and-set API. Read-modify-write is done by the application under its own lock (§5.1).
+- Read-modify-write is optimistic: `Master::write_if` (compare-and-set on `write_seq`, multi-key preconditions) with `Master::update` as the retry loop for one key (§5.1). No merge, no server-side transaction, no closure run under the writer lock.
 - `LogEntry.ops` is opaque bytes, forwarded verbatim; the CRC covers the header fields and the ops.
 - Divergence is detected from the epoch histories (nonces included), with CRC comparison and the rejection of slaves ahead of the master as backstops. It is resolved only by policy (`DivergencePolicy::Repair` or `Rebootstrap`) or with explicit consent: a `repoint` refuses by default and discards entries only with `AcceptDataLoss`. Repair rewrites only the keys the divergent suffix touched (§12.1) and falls back to a bootstrap whenever it cannot prove the result.
 - The bootstrap retention guard lasts until the follow-up Tail presents the lease, or the lease expires.

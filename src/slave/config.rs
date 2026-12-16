@@ -23,6 +23,10 @@ pub struct UpstreamConfig {
     pub server: String,
     pub port: u16,
     pub tls: Option<TlsClientConfig>,
+    /// Connects over the self-contained encrypted transport of [`crate::secure`]: the same
+    /// cluster keys as the upstream's `ServeConfig::secure`, the first one presented first.
+    /// Not combinable with `tls`.
+    pub secure: Option<crate::secure::ClusterKeys>,
     pub credentials: Arc<dyn CredentialsProvider>,
     /// What the slave compresses its requests with. Default `None`; see [`WireCompression`]
     /// for the upgrade-order rule. Responses are compressed per the server's setting.
@@ -35,6 +39,7 @@ impl UpstreamConfig {
             server: server.into(),
             port,
             tls: None,
+            secure: None,
             credentials: Arc::new(NoCredentials),
             compression: WireCompression::None,
         }
@@ -191,7 +196,7 @@ fn parse_test_max_group_entries(v: &str) -> usize {
     }
 }
 
-fn default_max_group_entries() -> usize {
+pub(crate) fn default_max_group_entries() -> usize {
     #[cfg(feature = "test-hooks")]
     if let Some(n) = test_max_group_entries() {
         return n;
@@ -219,6 +224,11 @@ pub struct SlaveConfig {
     pub reconnect: Backoff,
     /// Tail fetch batching. Default: real-time push.
     pub fetch: FetchConfig,
+    /// Minimum receive limit in bytes for each Tail, Bootstrap, or verification message.
+    /// Default: 64 MiB. Raise this if historical data needs larger messages than the
+    /// current upstream size hint allows. Larger advertised or requested sizes still
+    /// raise the receive limit.
+    pub receive_message_bytes_floor: usize,
     /// A repair (DESIGN.md §12.1) that would read, fetch or delete more than this many bytes
     /// of entries, keys and envelopes falls back to a bootstrap. Default 64 MiB; must be
     /// positive.
@@ -260,6 +270,7 @@ impl SlaveConfig {
             on_log_gap: GapPolicy::default(),
             reconnect: Backoff::default(),
             fetch: FetchConfig::default(),
+            receive_message_bytes_floor: 64 << 20,
             repair_max_bytes: 64 << 20,
             sync_writes: false,
             max_group_entries: default_max_group_entries(),

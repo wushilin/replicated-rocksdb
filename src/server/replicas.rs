@@ -214,10 +214,18 @@ impl ReplicaRegistry {
     /// several open streams (a reconnect whose old stream has not closed yet, or two streams
     /// under one id) counts once, by its best stream: in sync first, then the highest
     /// `applied_seq`. Otherwise one replica could satisfy a write concern of N > 1 alone.
-    pub(crate) fn acks(&self, epoch: u64, lag_max: Duration) -> Vec<(Seq, bool)> {
+    pub(crate) fn acks(
+        &self,
+        epoch: u64,
+        lag_max: Duration,
+        require_verified: bool,
+    ) -> Vec<(Seq, bool)> {
         let mut best: std::collections::BTreeMap<String, (bool, Seq)> =
             std::collections::BTreeMap::new();
         for c in self.streams().values() {
+            if require_verified && !c.peer_verified {
+                continue;
+            }
             let p = c.progress();
             let this = (p.in_sync(c.epoch, epoch, lag_max), p.applied_seq);
             let e = best.entry(c.node_id.clone()).or_insert(this);
@@ -376,20 +384,20 @@ mod tests {
                 .contains("below the previous")
         );
         assert_eq!(
-            reg.acks(1, Duration::from_secs(10)),
+            reg.acks(1, Duration::from_secs(10), false),
             vec![(7, false)],
             "not caught up yet"
         );
         h.cell().ack(9, 9).unwrap();
-        assert_eq!(reg.acks(1, Duration::from_secs(10)), vec![(9, true)]);
+        assert_eq!(reg.acks(1, Duration::from_secs(10), false), vec![(9, true)]);
         assert_eq!(
-            reg.acks(2, Duration::from_secs(10)),
+            reg.acks(2, Duration::from_secs(10), false),
             vec![(9, false)],
             "other epoch: not in sync"
         );
         drop(h);
         assert!(
-            reg.acks(1, Duration::from_secs(10)).is_empty(),
+            reg.acks(1, Duration::from_secs(10), false).is_empty(),
             "closed streams leave the registry"
         );
     }
@@ -403,7 +411,7 @@ mod tests {
         a.cell().ack(5, 5).unwrap(); // caught up: in sync
         let lag = Duration::from_secs(10);
         assert_eq!(
-            reg.acks(1, lag),
+            reg.acks(1, lag, false),
             vec![(5, true)],
             "node b: one entry, its in-sync stream"
         );
@@ -411,9 +419,30 @@ mod tests {
             node_id: "c".into(),
             ..new(2)
         });
-        assert_eq!(reg.acks(1, lag), vec![(5, true), (2, false)]);
+        assert_eq!(reg.acks(1, lag, false), vec![(5, true), (2, false)]);
         drop((a, b, other));
-        assert!(reg.acks(1, lag).is_empty());
+        assert!(reg.acks(1, lag, false).is_empty());
+    }
+
+    #[test]
+    fn verified_write_concern_counts_each_verified_identity_once() {
+        let reg = registry();
+        let unverified = reg.open(new(5));
+        unverified.cell().ack(5, 5).unwrap();
+        let lag = Duration::from_secs(10);
+        assert!(reg.acks(1, lag, true).is_empty());
+
+        let verified = reg.open(NewReplica {
+            peer_verified: true,
+            ..new(5)
+        });
+        let duplicate = reg.open(NewReplica {
+            peer_verified: true,
+            ..new(5)
+        });
+        verified.cell().ack(5, 5).unwrap();
+        duplicate.cell().ack(5, 5).unwrap();
+        assert_eq!(reg.acks(1, lag, true), vec![(5, true)]);
     }
 
     /// Kafka-style: an ack covering a send that drained the log makes the replica caught up
@@ -424,10 +453,10 @@ mod tests {
         let h = reg.open(new(0));
         h.cell().note_sent(3, 5); // did not drain: the node had 5
         h.cell().ack(3, 9).unwrap();
-        assert_eq!(reg.acks(1, Duration::from_secs(10)), vec![(3, false)]);
+        assert_eq!(reg.acks(1, Duration::from_secs(10), false), vec![(3, false)]);
         h.cell().note_sent(5, 5); // drained
         h.cell().ack(5, 9).unwrap(); // the node is at 9 by the time the ack arrives
-        assert_eq!(reg.acks(1, Duration::from_secs(10)), vec![(5, true)]);
+        assert_eq!(reg.acks(1, Duration::from_secs(10), false), vec![(5, true)]);
     }
 
     #[test]
@@ -435,9 +464,9 @@ mod tests {
         let reg = registry();
         let h = reg.open(new(3));
         h.cell().ack(3, 3).unwrap();
-        assert_eq!(reg.acks(1, Duration::from_millis(50)), vec![(3, true)]);
+        assert_eq!(reg.acks(1, Duration::from_millis(50), false), vec![(3, true)]);
         std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(reg.acks(1, Duration::from_millis(50)), vec![(3, false)]);
+        assert_eq!(reg.acks(1, Duration::from_millis(50), false), vec![(3, false)]);
     }
 
     #[test]
@@ -451,12 +480,12 @@ mod tests {
             cell.ack(4, 4).unwrap();
         });
         assert!(reg.wait_until(Duration::from_secs(5), |r| {
-            r.acks(1, Duration::from_secs(10)).iter().any(|a| a.0 >= 4)
+            r.acks(1, Duration::from_secs(10), false).iter().any(|a| a.0 >= 4)
         }));
         t.join().unwrap();
         let t0 = Instant::now();
         assert!(!reg.wait_until(Duration::from_millis(50), |r| {
-            r.acks(1, Duration::from_secs(10)).iter().any(|a| a.0 >= 5)
+            r.acks(1, Duration::from_secs(10), false).iter().any(|a| a.0 >= 5)
         }));
         assert!(t0.elapsed() >= Duration::from_millis(50));
     }

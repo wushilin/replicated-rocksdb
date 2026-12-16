@@ -5,6 +5,7 @@ mod bootstrap;
 mod client;
 pub(crate) use client::connect_upstream;
 mod config;
+pub(crate) use config::{MAX_GROUP_OPS_BYTES, default_max_group_entries};
 mod driver;
 mod inner;
 mod maintenance;

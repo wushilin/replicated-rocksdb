@@ -124,7 +124,8 @@ pub(crate) async fn install(
     let limit = usize::try_from(hs.max_entry_bytes)
         .unwrap_or(usize::MAX)
         .max(MAX_BOOTSTRAP_CHUNK_BYTES)
-        .saturating_add(DECODE_SLACK);
+        .saturating_add(DECODE_SLACK)
+        .max(inner.cfg.receive_message_bytes_floor);
     let req = pb::BootstrapRequest {
         client_id: inner.cfg.identifier.clone(),
     };
@@ -281,7 +282,7 @@ pub(crate) async fn install(
                     target_seq: s,
                     records: count,
                 });
-                if failpoint::fire("slave-bootstrap-after-chunk") {
+                if failpoint::fire_async("slave-bootstrap-after-chunk").await {
                     // Emulated stall mid-bootstrap: freeze until the test kills the node or
                     // repoints it.
                     unless_repointed(inner, generation, std::future::pending::<()>()).await?;

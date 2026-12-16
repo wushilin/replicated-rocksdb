@@ -31,13 +31,18 @@ Master(A) ──► Slave(B) ──► Slave(C)
 - **Durable by construction.** The mutation, its log entry and the position marker commit in
   one RocksDB `WriteBatch`, on the master and on every replica. A crash never leaves a
   half-applied entry, and replicas resume from their own durable position.
-- **Operator-friendly failover.** Promotion is manual and checked: the crate tells you which
-  replica is the safest candidate, refuses a promotion that would lose acknowledged data, and
-  fences a restarted old master so you never end up with two writers by accident.
+- **Operator-managed failover.** Stop or externally fence the old master before promoting a
+  replica. Checked promotion compares the peers it can reach and can proceed when peers are
+  unreachable. Reopening a stored master through `Node` checks peers before enabling writes.
 
 ## Features
 
 - **Master / slave roles** persisted on disk; opening a directory in the wrong role is refused.
+- **Fast bulk writes**: every master write is fsynced and concurrent writers share one fsync;
+  `put_nowait` / `write_nowait` (and `_async` twins) hand back a `PendingWrite` with the entry's
+  seq before the fsync, so one task can issue thousands of writes and `wait()` once on the last
+  handle (about 7x cheaper per write than waiting for each, measured on one disk). The entry is
+  provisional until that wait returns; see DESIGN.md §5.0.
 - **`Node` handle** (`Arc<Node>`): one object that holds either role and switches explicitly
   (`promote_checked`, `demote`, `rejoin_as_slave`, `unfence`), with an exact `state()` /
   `watch_state()` API. Callers keep their reference across role changes.
@@ -53,6 +58,9 @@ Master(A) ──► Slave(B) ──► Slave(C)
   bandwidth efficiency (`FetchConfig`).
 - **Write concern**: optionally make writes wait for acknowledgement from N in-sync replicas
   (`WriteConcern`), with Kafka-like `NotEnoughReplicas` / `AckTimeout` semantics.
+  Set `ServeLimits::require_verified_replica_ids` to count only replicas with distinct
+  verified mTLS certificate Common Names. With the default policy, write concern trusts
+  self-reported node IDs on connections without a verified certificate identity.
 - **Read-your-writes on replicas**: `wait_for_seq(seq)` blocks until a replica has applied a write.
 - **RocksDB tuning** through a restricted `Tunable` (buffers, compression, compaction style, block size, bloom filter, sync sizes; no merge operator, compaction filter, native TTL or prefix extractor), plus a shared block cache and rate limiter on `RocksTuning`. `property` / `property_int` on `Master`, `Slave` and `Node` read RocksDB properties.
 - **Column families** created and dropped through the log, with custom comparators via a registry.
@@ -66,7 +74,7 @@ Master(A) ──► Slave(B) ──► Slave(C)
   first so you can salvage them.
 - **Epoch history and identity**: every master incarnation starts a new epoch with a fresh
   nonce; promotions extend the history, so forks are always detectable.
-- **Security**: TLS (rustls), mTLS subject allow-lists, bearer tokens, per-method authorization
+- **Security**: TLS (rustls), mTLS subject allow-lists, bearer tokens, per-method authorization, or a certificate-free encrypted transport with one shared cluster key (`secure`, rotatable live with two keys; keys are only ever shown as fingerprints)
   (`Authenticator`), all pluggable.
 - **Observability**: `tracing` spans, `Slave::status`, `Master::replicas`, a `Status` RPC,
   optional JSON status and Prometheus metrics over HTTP on the replication port, and a `ReplicationListener` callback for applied entries, bootstraps, state changes and
@@ -82,8 +90,9 @@ Master(A) ──► Slave(B) ──► Slave(C)
   catalogs, permission sets: low write rate, many readers, every node must see the same data.
 - **Edge and multi-region caches with a single source of truth.** Chain replicas through a
   regional relay to keep WAN traffic to one stream per region.
-- **Warm standby / disaster recovery.** Keep a replica (with write concern if you need zero
-  loss of acknowledged writes) and promote it with a checked, auditable runbook.
+- **Warm standby / disaster recovery.** Use write concern to wait for replica acknowledgements.
+  Enable `SlaveConfig::sync_writes` on those replicas if acknowledgements must survive power
+  loss. Before promotion, verify that the candidate holds the writes you need to preserve.
 - **Embedded state for a stateful service.** Give a single-leader service (scheduler,
   coordinator, metadata store) a durable, replicated local store without running an external
   database.
@@ -94,9 +103,11 @@ Master(A) ──► Slave(B) ──► Slave(C)
 
 - You need multiple writers, consensus, or automatic leader election: use a Raft-based store.
 - You need high write throughput across many writers: the design targets **low update
-  frequency**, every master write is fsynced.
-- You need read-modify-write primitives (CAS, merge, counters) in the database: there are none
-  by design. Hold your own lock around `get` → compute → `put` (see the crate docs).
+  frequency**, every master write is fsynced (concurrent writers share one fsync through group
+  commit, which is always on).
+- You need merge operators or server-side transactions: there are none by design. For
+  read-modify-write use `Master::write_if` (compare-and-set on `write_seq`, several keys
+  allowed) or `Master::update` (that loop with retry for one key); see the crate docs.
 - You need a network query API: applications read in-process only.
 
 ## Quick start

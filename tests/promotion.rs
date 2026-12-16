@@ -251,8 +251,12 @@ async fn the_status_rpc_and_promotion_info_report_positions() {
     wait_state(&b, "streaming", |s| *s == SlaveState::Streaming).await;
     a.put("c", b"k", b"v").unwrap();
     assert_converged(&a, &[("b", &b)]).await;
-    wait_until("b in sync on a", || {
-        a.replicas().iter().any(|r| r.node_id == "b" && r.in_sync)
+    // Being in sync is not enough: the acknowledgement of the last entry may still be on its
+    // way, and the status below is expected to show it.
+    wait_until("a has b's acknowledgement of seq 2", || {
+        a.replicas()
+            .iter()
+            .any(|r| r.node_id == "b" && r.in_sync && r.applied_seq == 2)
     })
     .await;
 

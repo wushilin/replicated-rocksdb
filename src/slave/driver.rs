@@ -766,7 +766,8 @@ async fn tail(
     failpoint::pause("slave-before-tail-rpc").await;
     let pos = inner.store.position();
     let fetch = &inner.cfg.fetch;
-    let limit = tail_decode_limit(hs.max_entry_bytes, fetch.max_batch_bytes);
+    let limit = tail_decode_limit(hs.max_entry_bytes, fetch.max_batch_bytes)
+        .max(inner.cfg.receive_message_bytes_floor);
     let req = pb::TailRequest {
         client_id: inner.cfg.identifier.clone(),
         identity: Some(identity_to_pb(&identity)),

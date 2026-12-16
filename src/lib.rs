@@ -4,12 +4,14 @@
 //! of absolute operations (`Put`, `Delete`, `DeleteRange`, `CreateCf`, `DropCf`), which
 //! read-only slaves replay in order. See `DESIGN.md` and `PROTOCOL.md`.
 //!
-//! # Read-modify-write is the application's job
+//! # Read-modify-write
 //!
-//! This crate has no `update`, compare-and-set or merge. The writer lock serialises
-//! individual write calls only, so **between a `get` and a `put`, another writer can change
-//! the key, and that change will be lost.** To derive a new value from an old one (counters,
-//! appends, "insert if absent"), hold your own lock around the whole sequence:
+//! Read a value with its `write_seq` (`get_with_meta`), compute with no lock held, and
+//! commit with [`Master::write_if`], which fails with `Error::Conflict` if a key changed
+//! meanwhile. [`Master::update`] is that loop, with backoff, for one key. Only the resulting
+//! absolute ops are logged. There is no merge, and **between a plain `get` and a `put`,
+//! another writer can change the key, and that change will be lost.** The alternative is your
+//! own lock around the whole sequence:
 //!
 //! ```no_run
 //! # use replicated_rocksdb::{Master, Result};
@@ -63,13 +65,15 @@ pub mod log;
 mod master;
 mod node;
 pub mod read;
+pub mod secure;
 pub mod tuning;
 pub mod types;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::{Error, Result};
 pub use types::{
-    Batch, CfSpec, DbIdentity, Direction, EpochStart, IterMode, LogEntry, Op, Role, Seq, ValueMeta,
+    Batch, CfSpec, DbIdentity, Direction, EpochStart, IterMode, LogEntry, Op, Precondition, Retry,
+    Role, Seq, Update, ValueMeta,
 };
 
 #[doc(hidden)]
@@ -94,7 +98,7 @@ pub use config::{
     TlsClientConfig, TlsIdentity, TlsServerConfig, WireCompression, WriteConcern,
 };
 pub use log::{EntryIter, LogApi};
-pub use master::{DemoteRefused, Master, ReapStats};
+pub use master::{DemoteRefused, Master, PendingWrite, ReapStats};
 pub use server::replicas::{FetchSettings, ReplicaStatus};
 pub mod listener;
 mod slave;

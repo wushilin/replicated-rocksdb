@@ -5,7 +5,8 @@ use std::time::Duration;
 use super::writer::Inner;
 use crate::config::WriteConcern;
 use crate::error::{Error, Result};
-use crate::types::{Op, Seq};
+use super::committer::BuildFn;
+use crate::types::{Op, Precondition, Seq};
 
 impl Inner {
     /// How long a replica may go without being fully caught up and still count as in sync;
@@ -18,10 +19,17 @@ impl Inner {
     }
 
     /// In-sync replicas of the current epoch, and how many of them acknowledged `seq`.
-    fn in_sync(&self, seq: Seq) -> (usize, usize) {
-        let acks = self
-            .replicas
-            .acks(self.identity().epoch, self.replica_lag_time_max());
+    pub(super) fn in_sync(&self, seq: Seq) -> (usize, usize) {
+        let require_verified = self
+            .cfg
+            .serve
+            .as_ref()
+            .is_some_and(|serve| serve.limits.require_verified_replica_ids);
+        let acks = self.replicas.acks(
+            self.identity().epoch,
+            self.replica_lag_time_max(),
+            require_verified,
+        );
         let in_sync = acks.iter().filter(|(_, ins)| *ins).count();
         let acked = acks
             .iter()
@@ -30,11 +38,11 @@ impl Inner {
         (in_sync, acked)
     }
 
-    /// Commits one entry under `wc` (addendum §2). With `min_insync_replicas = N > 0`:
-    /// refuses with `NotEnoughReplicas` (nothing written, no seq consumed) if fewer than N
-    /// replicas are in sync; otherwise commits as usual (fsynced, writer lock released) and
-    /// then waits for N in-sync replicas to acknowledge the seq, or fails with `AckTimeout`
-    /// — the entry stays committed and keeps replicating.
+    /// Commits one entry under `wc` (addendum §2) through the group commit queue. With
+    /// `min_insync_replicas = N > 0`: refuses with `NotEnoughReplicas` (nothing written, no
+    /// seq consumed) if fewer than N replicas are in sync; otherwise commits (fsynced, writer
+    /// lock released) and then waits for N in-sync replicas to acknowledge the seq, or fails
+    /// with `AckTimeout`: the entry stays committed and keeps replicating.
     ///
     /// The in-sync check comes last, just before the commit and under the writer lock: a
     /// fenced writer (`WriterFenced`) and invalid input (`NoSuchCf`, `EntryTooLarge`, an
@@ -42,26 +50,29 @@ impl Inner {
     pub(crate) fn commit_with(
         &self,
         wc: &WriteConcern,
-        build: impl FnOnce(u64) -> Result<Vec<Op>>,
+        build: impl FnOnce(u64) -> Result<Vec<Op>> + Send + 'static,
     ) -> Result<Seq> {
+        self.commit_request(wc, Vec::new(), Box::new(build))
+    }
+
+    /// Like [`commit_with`](Self::commit_with), with preconditions checked under the writer lock.
+    pub(crate) fn commit_request(
+        &self,
+        wc: &WriteConcern,
+        pre: Vec<Precondition>,
+        build: BuildFn,
+    ) -> Result<Seq> {
+        let seq = self.submit(pre, build, wc)?;
+        self.await_acks(wc, seq)
+    }
+
+    /// Waits for `wc.min_insync_replicas` in-sync replicas to acknowledge `seq`.
+    pub(crate) fn await_acks(&self, wc: &WriteConcern, seq: Seq) -> Result<Seq> {
         let required = wc.min_insync_replicas;
-        if required == 0 {
-            return self.commit_ops(build);
-        }
-        let seq = {
-            let mut w = self.lock_writer()?;
-            self.commit_locked(&mut w, build, |_, _| {
-                let (in_sync, _) = self.in_sync(Seq::MAX);
-                if in_sync < required {
-                    Err(Error::NotEnoughReplicas { required, in_sync })
-                } else {
-                    Ok(())
-                }
-            })?
-        };
-        if self
-            .replicas
-            .wait_until(wc.ack_timeout, |_| self.in_sync(seq).1 >= required)
+        if required == 0
+            || self
+                .replicas
+                .wait_until(wc.ack_timeout, |_| self.in_sync(seq).1 >= required)
         {
             Ok(seq)
         } else {

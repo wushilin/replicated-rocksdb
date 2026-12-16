@@ -13,6 +13,32 @@ use support::{
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_large_values_replicate_after_the_master_lowers_its_write_limit() {
+    let c = Cluster::new();
+    let mut cfg = c.master_config("a");
+    cfg.max_entry_bytes = 20 << 20;
+    let m = replicated_rocksdb::Master::open(cfg.clone()).await.unwrap();
+    m.create_cf(CfSpec::new("c")).unwrap();
+    let (replica_cfg, listener) = c.slave_config("b", m.serve_addr().unwrap());
+    let b = Slave::open(replica_cfg.clone()).await.unwrap();
+    b.wait_for_seq(m.last_seq(), WAIT).await.unwrap();
+    b.shutdown().await.unwrap();
+
+    let value = vec![42; 17 << 20];
+    let seq = m.put("c", b"large", &value).unwrap();
+    cfg.max_entry_bytes = 1 << 20;
+    let m = c.restart_master(m, cfg).await;
+    let b = Slave::open(replica_cfg).await.unwrap();
+    let (fresh, _) = c.slave("fresh", m.serve_addr().unwrap()).await;
+    b.wait_for_seq(seq, WAIT).await.unwrap();
+    fresh.wait_for_seq(seq, WAIT).await.unwrap();
+
+    assert_eq!(listener.bootstraps(), 1, "the existing replica resumed via Tail");
+    assert_eq!(b.get("c", b"large").unwrap().as_deref(), Some(value.as_slice()));
+    assert_eq!(fresh.get("c", b"large").unwrap(), Some(value));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slave_bootstraps_then_tails_every_kind_of_write() {
     let c = Cluster::new();
     let m = c.master("a").await;
@@ -453,4 +479,137 @@ async fn a_replicated_cf_drop_waits_for_a_slave_snapshot() {
         physical(&c.path("b")).is_ok_and(|n| n == 0)
     })
     .await;
+}
+
+/// Optimistic read-modify-write is replication safe: contended `update`s and refused
+/// `write_if`s leave only ordinary absolute `Put`/`Delete` entries in a gap-free log, and a
+/// slave following them converges to the same state, stamps included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn optimistic_updates_replicate_as_plain_absolute_ops() {
+    use replicated_rocksdb::{Precondition, Retry, Update};
+    use std::sync::Arc;
+
+    let c = Cluster::new();
+    let m = Arc::new(c.master("a").await);
+    m.create_cf(CfSpec::new("c")).unwrap();
+    let (b, lb) = c.slave("b", m.serve_addr().unwrap()).await;
+    assert_converged(&*m, &[("b", &b)]).await; // bootstrapped before we note the position
+    let boot_seq = b.last_seq();
+    assert_eq!(boot_seq, 1, "just the CreateCf");
+
+    let (tasks, each) = (6u64, 20u64);
+    let patient = Retry {
+        max_attempts: 10_000,
+        ..Retry::default()
+    };
+    let handles: Vec<_> = (0..tasks)
+        .map(|_| {
+            let m = m.clone();
+            tokio::spawn(async move {
+                for _ in 0..each {
+                    m.update_with("c", b"n", patient, |v| {
+                        let n = v.map_or(0, |(v, _)| u64::from_be_bytes(v.try_into().unwrap()));
+                        Update::Put((n + 1).to_be_bytes().to_vec())
+                    })
+                    .await
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.await.unwrap();
+    }
+    // Refused writes, a skip, a delete and a multi-key write_if, mixed in.
+    let before = m.last_seq();
+    let mut stale = Batch::new();
+    stale.put("c", b"n", b"clobber");
+    assert!(matches!(
+        m.write_if(stale, &[Precondition::unchanged("c", b"n", Some(1))]),
+        Err(Error::Conflict { .. })
+    ));
+    assert_eq!(m.update("c", b"n", |_| Update::Skip).await.unwrap(), None);
+    assert_eq!(
+        m.last_seq(),
+        before,
+        "refused and skipped writes log nothing"
+    );
+    let stamp = m.get_with_meta("c", b"n").unwrap().unwrap().1.write_seq;
+    let mut multi = Batch::new();
+    multi.put("c", b"x", b"1").delete("c", b"n");
+    m.write_if(
+        multi,
+        &[
+            Precondition::unchanged("c", b"n", Some(stamp)),
+            Precondition::unchanged("c", b"x", None),
+        ],
+    )
+    .unwrap();
+
+    assert_converged(&*m, &[("b", &b)]).await;
+    assert_eq!(b.get("c", b"n").unwrap(), None);
+    assert_eq!(
+        b.get_with_meta("c", b"x").unwrap(),
+        m.get_with_meta("c", b"x").unwrap()
+    );
+    // Only absolute ops, in a log without gaps; the slave's copy is the master's, byte for byte.
+    let entries: Vec<_> = m
+        .entries_since(boot_seq)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(entries.len() as u64, tasks * each + 1);
+    for (i, e) in entries.iter().enumerate() {
+        assert_eq!(e.seq, boot_seq + 1 + i as u64);
+        assert!(
+            e.decode_ops()
+                .unwrap()
+                .iter()
+                .all(|op| matches!(op, Op::Put { .. } | Op::Delete { .. })),
+            "entry {} holds a non-absolute op",
+            e.seq
+        );
+    }
+    let ours: Vec<_> = b
+        .entries_since(boot_seq)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(ours, entries);
+    lb.assert_no_violations();
+}
+
+/// Entries handed out by `*_nowait` and made durable with one wait replicate like any other:
+/// the slave converges and its log is byte-identical to the master's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unwaited_writes_replicate_after_they_are_durable() {
+    let c = Cluster::new();
+    let m = c.master("a").await;
+    m.create_cf(CfSpec::new("c")).unwrap();
+    let (b, _) = c.slave("b", m.serve_addr().unwrap()).await;
+    assert_converged(&m, &[("b", &b)]).await;
+    let mut last = None;
+    for i in 0..3000u32 {
+        last = Some(
+            m.put_nowait("c", format!("k{i:04}").as_bytes(), b"v")
+                .unwrap(),
+        );
+        if i % 500 == 0 {
+            last = Some(
+                m.delete_nowait("c", format!("k{:04}", i / 2).as_bytes())
+                    .unwrap(),
+            );
+        }
+    }
+    last.unwrap().wait().unwrap();
+    assert_converged(&m, &[("b", &b)]).await;
+    let ours: Vec<_> = LogApi::entries_since(&b, 1)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .collect();
+    let theirs: Vec<_> = LogApi::entries_since(&m, 1)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .collect();
+    assert_eq!(ours, theirs);
 }

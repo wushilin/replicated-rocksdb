@@ -513,7 +513,9 @@ async fn produce(
                 pb.crc32c ^= 1;
             }
             pending.entries.push(pb);
-            if failpoint::fire("server-tail-after-entry") {
+            // `fire_async`, not `fire`: tests hold the stream here with a blocking callback,
+            // which must park a blocking-pool thread, never a runtime worker.
+            if failpoint::fire_async("server-tail-after-entry").await {
                 send_pending!();
                 return out
                     .end(Status::unavailable("failpoint server-tail-after-entry"))

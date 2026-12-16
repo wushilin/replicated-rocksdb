@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "release/**", "feat/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            args: ""
+            group_entries: ""
+          - name: groups of one
+            args: "--features test-hooks"
+            group_entries: "1"
+          - name: failpoints
+            args: "--features failpoints"
+            group_entries: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages (protoc for the proto build, libclang for RocksDB bindings)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libclang-dev
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Clippy
+        if: matrix.name == 'failpoints'
+        run: cargo clippy --all-targets --examples --features failpoints
+      - name: Test
+        run: |
+          if [ -n "${{ matrix.group_entries }}" ]; then
+            export RRDB_TEST_MAX_GROUP_ENTRIES="${{ matrix.group_entries }}"
+          fi
+          status=0
+          cargo test ${{ matrix.args }} --no-fail-fast > test.log 2>&1 || status=$?
+          cat test.log
+          # The failures, as annotations: readable without opening the job log.
+          grep -A3 -E "panicked at|^error" test.log | grep -v "^--" | head -40 \
+            | sed 's/%/%25/g' | paste -sd'\t' | sed 's/\t/%0A/g;s/^/::error title=failures::/'
+          exit $status
+
+  msrv:
+    name: minimum supported Rust version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libclang-dev
+      - name: Rust, at the version Cargo.toml declares
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal && rustup default "$msrv"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-targets --examples --locked

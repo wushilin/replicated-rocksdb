@@ -69,10 +69,11 @@ pub(crate) fn connect(inner: &Inner) -> Result<Client> {
 pub(crate) async fn connect_now(inner: &Inner) -> Result<Client> {
     let up = inner.upstream();
     let (endpoint, meta) = endpoint_for(&up, &inner.cfg.identifier, inner.cfg.connect_timeout)?;
-    let channel = endpoint
-        .connect()
-        .await
-        .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+    let channel = match secure_connector(&up) {
+        Some(c) => endpoint.connect_with_connector(c).await,
+        None => endpoint.connect().await,
+    }
+    .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
     Ok(new_client(channel, meta, up.compression))
 }
 
@@ -83,7 +84,18 @@ pub(crate) fn connect_upstream(
     connect_timeout: Duration,
 ) -> Result<Client> {
     let (endpoint, meta) = endpoint_for(up, identifier, connect_timeout)?;
-    Ok(new_client(endpoint.connect_lazy(), meta, up.compression))
+    let channel = match secure_connector(up) {
+        Some(c) => endpoint.connect_with_connector_lazy(c),
+        None => endpoint.connect_lazy(),
+    };
+    Ok(new_client(channel, meta, up.compression))
+}
+
+/// The connector that runs the cluster-key handshake, when `up` asks for the secure transport.
+fn secure_connector(up: &UpstreamConfig) -> Option<crate::secure::Connector> {
+    up.secure.clone().map(|keys| {
+        crate::secure::Connector::new(keys, Arc::new(crate::clock::SystemClock))
+    })
 }
 
 /// The one place a `ReplicationClient` is built: always accepts zstd, sends it when configured.
@@ -107,6 +119,11 @@ fn endpoint_for(
         .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(10))
         .keep_alive_while_idle(true);
+    if up.secure.is_some() && up.tls.is_some() {
+        return Err(Error::Config(
+            "upstream secure and tls are alternatives; configure only one".into(),
+        ));
+    }
     if let Some(tls) = &up.tls {
         endpoint = endpoint
             .tls_config(tls.to_tonic(&up.server))
