@@ -592,11 +592,21 @@ pub(crate) async fn start(
     } else {
         builder.add_service(service)
     };
-    let task = tokio::spawn(
-        router.serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
-            stopped(&mut signal).await
-        }),
-    );
+    let stop = async move { stopped(&mut signal).await };
+    let task = match &state.cfg.secure {
+        // Each connection proves it holds a cluster key before tonic sees a byte of it.
+        Some(keys) => {
+            let incoming = crate::secure::incoming(
+                listener,
+                keys.clone(),
+                Arc::new(crate::clock::SystemClock),
+            );
+            tokio::spawn(router.serve_with_incoming_shutdown(incoming, stop))
+        }
+        None => tokio::spawn(
+            router.serve_with_incoming_shutdown(TcpListenerStream::new(listener), stop),
+        ),
+    };
     let sweep = tokio::spawn(sweep_leases(state.clone(), shutdown_rx));
     tracing::info!(%addr, "replication server listening");
     Ok(ServerHandle {

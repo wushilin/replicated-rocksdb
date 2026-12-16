@@ -38,6 +38,11 @@ Master(A) ──► Slave(B) ──► Slave(C)
 ## Features
 
 - **Master / slave roles** persisted on disk; opening a directory in the wrong role is refused.
+- **Fast bulk writes**: every master write is fsynced and concurrent writers share one fsync;
+  `put_nowait` / `write_nowait` (and `_async` twins) hand back a `PendingWrite` with the entry's
+  seq before the fsync, so one task can issue thousands of writes and `wait()` once on the last
+  handle (about 7x cheaper per write than waiting for each, measured on one disk). The entry is
+  provisional until that wait returns; see DESIGN.md §5.0.
 - **`Node` handle** (`Arc<Node>`): one object that holds either role and switches explicitly
   (`promote_checked`, `demote`, `rejoin_as_slave`, `unfence`), with an exact `state()` /
   `watch_state()` API. Callers keep their reference across role changes.
@@ -66,7 +71,7 @@ Master(A) ──► Slave(B) ──► Slave(C)
   first so you can salvage them.
 - **Epoch history and identity**: every master incarnation starts a new epoch with a fresh
   nonce; promotions extend the history, so forks are always detectable.
-- **Security**: TLS (rustls), mTLS subject allow-lists, bearer tokens, per-method authorization
+- **Security**: TLS (rustls), mTLS subject allow-lists, bearer tokens, per-method authorization, or a certificate-free encrypted transport with one shared cluster key (`secure`, rotatable live with two keys; keys are only ever shown as fingerprints)
   (`Authenticator`), all pluggable.
 - **Observability**: `tracing` spans, `Slave::status`, `Master::replicas`, a `Status` RPC,
   optional JSON status and Prometheus metrics over HTTP on the replication port, and a `ReplicationListener` callback for applied entries, bootstraps, state changes and
@@ -94,9 +99,11 @@ Master(A) ──► Slave(B) ──► Slave(C)
 
 - You need multiple writers, consensus, or automatic leader election: use a Raft-based store.
 - You need high write throughput across many writers: the design targets **low update
-  frequency**, every master write is fsynced.
-- You need read-modify-write primitives (CAS, merge, counters) in the database: there are none
-  by design. Hold your own lock around `get` → compute → `put` (see the crate docs).
+  frequency**, every master write is fsynced (concurrent writers share one fsync through group
+  commit, which is always on).
+- You need merge operators or server-side transactions: there are none by design. For
+  read-modify-write use `Master::write_if` (compare-and-set on `write_seq`, several keys
+  allowed) or `Master::update` (that loop with retry for one key); see the crate docs.
 - You need a network query API: applications read in-process only.
 
 ## Quick start

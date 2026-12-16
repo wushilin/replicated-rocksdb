@@ -103,6 +103,10 @@ pub struct MasterConfig {
     /// Default write concern of every data write method (CF operations are exempt). Default:
     /// asynchronous (no acks awaited).
     pub write_concern: WriteConcern,
+    /// The most entries one group commit may hold. Concurrent writers share one fsync; this
+    /// only bounds how many (DESIGN.md §5.0). Group commit is always on; with 1 every write
+    /// is its own group. Default 256.
+    pub max_group_entries: usize,
 }
 
 impl MasterConfig {
@@ -136,6 +140,7 @@ impl MasterConfig {
             clock: Arc::new(SystemClock),
             serve: None,
             write_concern: WriteConcern::default(),
+            max_group_entries: crate::slave::default_max_group_entries(),
         }
     }
 
@@ -143,6 +148,9 @@ impl MasterConfig {
         validate_identifier(&self.identifier)?;
         if self.max_entry_bytes == 0 {
             return Err(Error::Config("max_entry_bytes must be positive".into()));
+        }
+        if self.max_group_entries == 0 {
+            return Err(Error::Config("max_group_entries must be at least 1".into()));
         }
         if self.reaper.max_deletes_per_entry == 0 || self.reaper.max_deletes_per_round == 0 {
             return Err(Error::Config("reaper limits must be positive".into()));
@@ -321,8 +329,13 @@ pub struct ServeConfig {
     /// 0 picks a free port; read it back with `serve_addr()`.
     pub port: u16,
     pub tls: Option<TlsServerConfig>,
+    /// Serves over the self-contained encrypted transport of [`crate::secure`] instead of
+    /// TLS: every node shares a cluster key and no certificates are involved. Replicas must
+    /// set the same keys in `UpstreamConfig::secure`. Not combinable with `tls` or with
+    /// `http_status` (the status endpoints would be unreachable to ordinary HTTP clients).
+    pub secure: Option<crate::secure::ClusterKeys>,
     pub authenticator: Arc<dyn crate::auth::Authenticator>,
-    /// Allows token authentication without TLS. Loopback and tests only.
+    /// Allows token authentication without TLS or `secure`. Loopback and tests only.
     pub allow_plaintext_token: bool,
     pub limits: ServeLimits,
     /// What the server compresses its responses with. Default `None`; see [`WireCompression`]
@@ -345,6 +358,7 @@ impl ServeConfig {
             bind,
             port,
             tls: None,
+            secure: None,
             authenticator,
             allow_plaintext_token: false,
             limits: ServeLimits::default(),
@@ -369,12 +383,24 @@ impl ServeConfig {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.authenticator.validate()?;
-        if self.allow_plaintext_token && self.tls.is_none() && !self.bind.is_loopback() {
+        if self.secure.is_some() && self.tls.is_some() {
+            return Err(Error::Config(
+                "serve.secure and serve.tls are alternatives; configure only one".into(),
+            ));
+        }
+        if self.secure.is_some() && self.http_status {
+            return Err(Error::Config(
+                "serve.http_status needs plain HTTP and cannot be combined with serve.secure"
+                    .into(),
+            ));
+        }
+        let encrypted = self.tls.is_some() || self.secure.is_some();
+        if self.allow_plaintext_token && !encrypted && !self.bind.is_loopback() {
             tracing::warn!(bind = %self.bind, "allow_plaintext_token is set on a non-loopback address; tokens travel unencrypted");
         }
-        if self.tls.is_none() && self.authenticator.uses_tokens() && !self.allow_plaintext_token {
+        if !encrypted && self.authenticator.uses_tokens() && !self.allow_plaintext_token {
             return Err(Error::Config(
-                "token authentication without TLS is refused; configure tls or set allow_plaintext_token".into(),
+                "token authentication without TLS is refused; configure tls or secure, or set allow_plaintext_token".into(),
             ));
         }
         let l = &self.limits;
@@ -405,6 +431,27 @@ impl ServeConfig {
 mod serve_tests {
     use super::*;
     use crate::auth::{AllowAll, TokenAuthenticator};
+
+    #[test]
+    fn the_secure_transport_replaces_tls_and_excludes_http_status() {
+        use crate::secure::{ClusterKey, ClusterKeys};
+        let localhost = std::net::IpAddr::from([127, 0, 0, 1]);
+        let keys = ClusterKeys::single(ClusterKey::generate());
+        let mut cfg = ServeConfig::new(localhost, 0, Arc::new(AllowAll));
+        cfg.secure = Some(keys.clone());
+        cfg.validate().unwrap();
+        cfg.http_status = true;
+        assert!(
+            cfg.validate().is_err(),
+            "the status endpoints need plain HTTP"
+        );
+        cfg.http_status = false;
+        // Token authentication is accepted without TLS once the transport is encrypted.
+        let mut tok = ServeConfig::new(localhost, 0, Arc::new(TokenAuthenticator::new(["t"])));
+        assert!(tok.validate().is_err());
+        tok.secure = Some(keys);
+        tok.validate().unwrap();
+    }
 
     #[test]
     fn wire_compression_defaults_to_none() {

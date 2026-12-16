@@ -11,6 +11,11 @@
 //! `slave-before-bootstrap-rpc` (a handshake decided to bootstrap, before the Bootstrap RPC; `pause`),
 //! `slave-before-tail-rpc` (a slave is about to open its Tail stream; `pause`),
 //! `master-bump-epoch-write` (the synced write of `bump_epoch` fails),
+//! `master-group-commit` (the flusher's fsynced write of a group fails, as a full disk would;
+//! `panic` kills the flusher thread),
+//! `master-prepare` (`panic` kills the preparer thread),
+//! `master-pipeline-before-release` (a pipeline thread, after answering its callers and before
+//! letting go of the database; `sleep`),
 //! `slave-commit-io` (a slave's commit of a received entry fails with an I/O error),
 //! `verify-before-finish` (a slave's verify run, after the comparison, before its report is acted on; `pause`),
 //! `server-verify-begin` (the server's VerifyBegin handler, before it answers; `pause`),

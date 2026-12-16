@@ -331,6 +331,16 @@ impl Node {
         }
     }
 
+    /// For async master calls: waits behind a running switch, then holds the node.
+    async fn master(&self) -> Result<RwLockReadGuard<'_, Master>> {
+        let g = self.role.read().await;
+        RwLockReadGuard::try_map(g, |c| match c {
+            Current::Master(m) => Some(m),
+            _ => None,
+        })
+        .map_err(|g| g.unavailable())
+    }
+
     /// For async slave-admin calls: waits behind a running switch, then holds the node.
     async fn slave(&self) -> Result<RwLockReadGuard<'_, Slave>> {
         let g = self.role.read().await;
@@ -474,6 +484,64 @@ impl Node {
     /// [`Master::write_with`].
     pub fn write_with(&self, batch: Batch, concern: WriteConcern) -> Result<Seq> {
         self.with_master(|m| m.write_with(batch, concern))
+    }
+
+    /// [`Master::write_nowait`]: a [`PendingWrite`] at once, durable only once it is waited
+    /// on. The handle belongs to this master: if the node switches role first, waiting on it
+    /// reports `WriterFenced`.
+    pub fn write_nowait(&self, batch: Batch) -> Result<crate::PendingWrite> {
+        self.with_master(|m| m.write_nowait(batch))
+    }
+
+    /// [`Master::put_nowait`].
+    pub fn put_nowait(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<crate::PendingWrite> {
+        self.with_master(|m| m.put_nowait(cf, key, value))
+    }
+
+    /// [`Master::delete_nowait`].
+    pub fn delete_nowait(&self, cf: &str, key: &[u8]) -> Result<crate::PendingWrite> {
+        self.with_master(|m| m.delete_nowait(cf, key))
+    }
+
+    /// [`Master::write_if_nowait`].
+    pub fn write_if_nowait(
+        &self,
+        batch: Batch,
+        preconditions: &[crate::Precondition],
+    ) -> Result<crate::PendingWrite> {
+        self.with_master(|m| m.write_if_nowait(batch, preconditions))
+    }
+
+    /// [`Master::write_nowait_async`]. Waits behind a running role switch.
+    pub async fn write_nowait_async(&self, batch: Batch) -> Result<crate::PendingWrite> {
+        self.master().await?.write_nowait_async(batch).await
+    }
+
+    /// [`Master::put_nowait_async`].
+    pub async fn put_nowait_async(
+        &self,
+        cf: &str,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<crate::PendingWrite> {
+        self.master().await?.put_nowait_async(cf, key, value).await
+    }
+
+    /// [`Master::delete_nowait_async`].
+    pub async fn delete_nowait_async(&self, cf: &str, key: &[u8]) -> Result<crate::PendingWrite> {
+        self.master().await?.delete_nowait_async(cf, key).await
+    }
+
+    /// [`Master::write_if_nowait_async`].
+    pub async fn write_if_nowait_async(
+        &self,
+        batch: Batch,
+        preconditions: &[crate::Precondition],
+    ) -> Result<crate::PendingWrite> {
+        self.master()
+            .await?
+            .write_if_nowait_async(batch, preconditions)
+            .await
     }
 
     /// [`Master::create_cf`].

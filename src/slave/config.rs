@@ -23,6 +23,10 @@ pub struct UpstreamConfig {
     pub server: String,
     pub port: u16,
     pub tls: Option<TlsClientConfig>,
+    /// Connects over the self-contained encrypted transport of [`crate::secure`]: the same
+    /// cluster keys as the upstream's `ServeConfig::secure`, the first one presented first.
+    /// Not combinable with `tls`.
+    pub secure: Option<crate::secure::ClusterKeys>,
     pub credentials: Arc<dyn CredentialsProvider>,
     /// What the slave compresses its requests with. Default `None`; see [`WireCompression`]
     /// for the upgrade-order rule. Responses are compressed per the server's setting.
@@ -35,6 +39,7 @@ impl UpstreamConfig {
             server: server.into(),
             port,
             tls: None,
+            secure: None,
             credentials: Arc::new(NoCredentials),
             compression: WireCompression::None,
         }
@@ -191,7 +196,7 @@ fn parse_test_max_group_entries(v: &str) -> usize {
     }
 }
 
-fn default_max_group_entries() -> usize {
+pub(crate) fn default_max_group_entries() -> usize {
     #[cfg(feature = "test-hooks")]
     if let Some(n) = test_max_group_entries() {
         return n;

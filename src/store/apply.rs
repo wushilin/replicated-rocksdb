@@ -73,6 +73,12 @@ impl PreparedGroup {
     pub(crate) fn position(&self) -> Position {
         self.last
     }
+
+    /// Adds master-local keys (`__ttl_index`, `__meta.last_ts`) to the group's `WriteBatch`.
+    /// They are not part of any entry and are never replicated.
+    pub(crate) fn batch_mut(&mut self) -> &mut WriteBatch {
+        &mut self.batch
+    }
 }
 
 /// True when `ops` change the CF registry (such entries never share a batch).
@@ -104,6 +110,40 @@ impl Store {
             crc: entry.crc32c,
             cf_change,
         })
+    }
+
+    /// Checks everything [`prepare_in_group`](Self::prepare_in_group) would refuse in
+    /// `ops` (a data entry, never a CF entry): the structure, an unknown column family and an
+    /// invalid range. The master runs it when it hands out a seq, so that the later commit
+    /// cannot fail on the content of an entry whose seq the caller already holds. It reads only
+    /// the CF registry, which changes only through CF entries, and those commit alone.
+    pub(crate) fn validate_ops(&self, ops: &[Op]) -> Result<()> {
+        check_structure(ops)?;
+        let live = self.cfs.read();
+        for op in ops {
+            match op {
+                Op::Put { cf, .. } | Op::Delete { cf, .. } => {
+                    if !live.contains_key(cf) {
+                        return Err(Error::NoSuchCf(cf.clone()));
+                    }
+                }
+                Op::DeleteRange { cf, start, end } => {
+                    let phys = live
+                        .get(cf)
+                        .ok_or_else(|| Error::NoSuchCf(cf.clone()))?;
+                    let cmp = self.tuning().comparators.compare(
+                        phys.entry.spec.comparator.as_deref(),
+                        start,
+                        end,
+                    );
+                    if cmp != Ordering::Less {
+                        return Err(Error::InvalidRange);
+                    }
+                }
+                Op::CreateCf { .. } | Op::DropCf { .. } => {}
+            }
+        }
+        Ok(())
     }
 
     /// Adds `entry` to `group` as its next entry. On error the group is unchanged (nothing of

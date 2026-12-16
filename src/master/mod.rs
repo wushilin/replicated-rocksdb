@@ -1,11 +1,14 @@
 //! The writable master node.
 
+mod committer;
+mod pending;
 mod maintenance;
 mod reaper;
 mod source;
 mod write_concern;
 pub(crate) mod writer;
 
+pub use pending::PendingWrite;
 pub use reaper::ReapStats;
 
 use std::net::SocketAddr;
@@ -17,6 +20,7 @@ use tokio::task::JoinHandle;
 
 use crate::codec::validate_cf_name;
 use crate::config::{MasterConfig, WriteConcern};
+use crate::error::Error;
 use crate::error::Result;
 use crate::log::{EntryIter, LogApi};
 use crate::read::{ReadApi, ReadSnapshot};
@@ -26,7 +30,8 @@ use crate::store::Store;
 use crate::store::meta::{self, key};
 use crate::store::read::DbIter;
 use crate::types::{
-    Batch, CfSpec, DbIdentity, Direction, EpochStart, IterMode, Op, Role, Seq, ValueMeta, expire_at,
+    Batch, CfSpec, DbIdentity, Direction, EpochStart, IterMode, Op, Precondition, Retry, Role, Seq,
+    Update, ValueMeta, expire_at,
 };
 use writer::Inner;
 
@@ -34,11 +39,12 @@ use writer::Inner;
 ///
 /// # Read-modify-write
 ///
-/// There is no `update`, compare-and-set or merge. Each write method serialises one call
-/// only: **between your `get` and your `put`, another writer can change the key, and that
-/// change will be lost.** If a new value is derived from an old one, hold your own lock
-/// around the whole get → compute → put sequence, and make every writer of those keys take
-/// the same lock. See DESIGN.md §5.1.
+/// Optimistic concurrency is built in: read a value with its `write_seq`
+/// ([`get_with_meta`](ReadApi::get_with_meta)), compute with no lock held, and commit with
+/// [`write_if`](Self::write_if), which fails with `Error::Conflict` if the key changed.
+/// [`update`](Self::update) is that loop, with backoff, for one key. A plain `get` followed
+/// by a plain `put` is not protected: **another writer can change the key in between, and
+/// that change will be lost.** There is no merge. See DESIGN.md §5.1.
 ///
 /// # Closing
 ///
@@ -97,7 +103,7 @@ impl Master {
                 (id, history)
             }
         };
-        let inner = Arc::new(Inner::new(store, cfg, meta.last_ts, identity, history));
+        let inner = Inner::new(store, cfg, meta.last_ts, identity, history);
         if new_epoch && !fresh {
             inner.bump_epoch()?;
         }
@@ -186,7 +192,7 @@ impl Master {
     /// not undo the write; see [`write_with`](Self::write_with)).
     pub fn put_with_ttl(&self, cf: &str, key: &[u8], value: &[u8], ttl: Duration) -> Result<Seq> {
         let (cf, key, value) = (cf.to_string(), key.to_vec(), value.to_vec());
-        self.inner.commit_with(&self.inner.cfg.write_concern, |ts| {
+        self.inner.commit_with(&self.inner.cfg.write_concern, move |ts| {
             Ok(vec![Op::Put {
                 cf,
                 key,
@@ -245,6 +251,121 @@ impl Master {
             .commit_with(&self.inner.cfg.write_concern, |ts| Ok(batch.into_ops(ts)))
     }
 
+    /// Queues `batch` and returns a [`PendingWrite`] **before the entry is durable**: the call
+    /// waits only until the entry has its seq (microseconds, or about one fsync if the
+    /// pipeline is full), not for the disk. Write as many entries as you like this way, then
+    /// [`wait`](PendingWrite::wait) on the **last** handle (a disk-full or I/O failure shows
+    /// up there, as `CommitFailed`, never at this call): entries become durable in seq
+    /// order, so that waits for all of them, and the writes share fsyncs.
+    ///
+    /// Until a wait succeeds the entry is **provisional**: not visible to reads, not
+    /// replicated, and lost if the process dies first (and, after a failed commit, the seq
+    /// may go to another entry; check by value). A write that fails validation (`NoSuchCf`,
+    /// `EntryTooLarge`, ...) fails here and gets no seq. No write concern applies; see
+    /// [`PendingWrite::wait_with`]. Dropping the `Master` (or `shutdown`) flushes what was
+    /// handed out.
+    ///
+    /// The read-modify-write caveat of [`write`](Self::write) applies unchanged. Async code
+    /// should use [`write_nowait_async`](Self::write_nowait_async).
+    pub fn write_nowait(&self, batch: Batch) -> Result<PendingWrite> {
+        let seq = self
+            .inner
+            .submit_nowait(Vec::new(), Box::new(|ts| Ok(batch.into_ops(ts))))?;
+        Ok(PendingWrite::new(seq, &self.inner))
+    }
+
+    /// [`write_nowait`](Self::write_nowait), awaiting the seq instead of blocking for it.
+    pub async fn write_nowait_async(&self, batch: Batch) -> Result<PendingWrite> {
+        let seq = self
+            .inner
+            .submit_nowait_async(Vec::new(), Box::new(|ts| Ok(batch.into_ops(ts))))
+            .await?;
+        Ok(PendingWrite::new(seq, &self.inner))
+    }
+
+    /// [`write_nowait`](Self::write_nowait) for one put.
+    pub fn put_nowait(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<PendingWrite> {
+        let mut b = Batch::new();
+        b.put(cf, key, value);
+        self.write_nowait(b)
+    }
+
+    /// [`put_nowait`](Self::put_nowait), awaiting the seq.
+    pub async fn put_nowait_async(
+        &self,
+        cf: &str,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<PendingWrite> {
+        let mut b = Batch::new();
+        b.put(cf, key, value);
+        self.write_nowait_async(b).await
+    }
+
+    /// [`write_nowait`](Self::write_nowait) for one delete.
+    pub fn delete_nowait(&self, cf: &str, key: &[u8]) -> Result<PendingWrite> {
+        let mut b = Batch::new();
+        b.delete(cf, key);
+        self.write_nowait(b)
+    }
+
+    /// [`delete_nowait`](Self::delete_nowait), awaiting the seq.
+    pub async fn delete_nowait_async(&self, cf: &str, key: &[u8]) -> Result<PendingWrite> {
+        let mut b = Batch::new();
+        b.delete(cf, key);
+        self.write_nowait_async(b).await
+    }
+
+    /// [`write_nowait`](Self::write_nowait) with preconditions (see
+    /// [`write_if`](Self::write_if)). They also see entries that are handed out and not yet
+    /// durable. A `Conflict` fails here and gets no seq. A precondition stamp is the
+    /// [`seq`](PendingWrite::seq) of the write you build on.
+    pub fn write_if_nowait(
+        &self,
+        batch: Batch,
+        preconditions: &[Precondition],
+    ) -> Result<PendingWrite> {
+        let seq = self.inner.submit_nowait(
+            preconditions.to_vec(),
+            Box::new(|ts| Ok(batch.into_ops(ts))),
+        )?;
+        Ok(PendingWrite::new(seq, &self.inner))
+    }
+
+    /// [`write_if_nowait`](Self::write_if_nowait), awaiting the seq.
+    pub async fn write_if_nowait_async(
+        &self,
+        batch: Batch,
+        preconditions: &[Precondition],
+    ) -> Result<PendingWrite> {
+        let seq = self
+            .inner
+            .submit_nowait_async(
+                preconditions.to_vec(),
+                Box::new(|ts| Ok(batch.into_ops(ts))),
+            )
+            .await?;
+        Ok(PendingWrite::new(seq, &self.inner))
+    }
+
+    /// Blocks until `seq` is durable. For a seq you only have as a number; a
+    /// [`PendingWrite`] has [`wait`](PendingWrite::wait). `Err(CommitFailed)` if the commit
+    /// failed first, `Err(WriterFenced)` if the writer was fenced or closed without a recorded
+    /// cause, `Err(Config)` for a seq that was never handed out.
+    pub fn wait_durable(&self, seq: Seq) -> Result<()> {
+        self.inner
+            .pipe
+            .wait_durable(&self.inner.seq_tx.subscribe(), seq)
+    }
+
+    /// Like [`wait_durable`](Self::wait_durable), awaiting instead of blocking.
+    pub async fn wait_durable_async(&self, seq: Seq) -> Result<()> {
+        self.inner
+            .pipe
+            .wait_durable_async(self.inner.seq_tx.subscribe(), seq)
+            .await
+    }
+
     /// Like [`write`](Self::write), with an explicit write concern instead of
     /// `MasterConfig::write_concern`. With `min_insync_replicas = N > 0` it refuses with
     /// `NotEnoughReplicas` when fewer than N replicas are in sync (nothing written), and
@@ -275,6 +396,95 @@ impl Master {
             expire_at_ms: None,
         };
         self.inner.commit_with(&concern, |_| Ok(vec![op]))
+    }
+
+    /// Like [`write`](Self::write), but commits only if every [`Precondition`] still holds,
+    /// checked under the writer lock right before the commit: compare-and-set on the
+    /// `write_seq` you read with [`get_with_meta`](ReadApi::get_with_meta). If one does not,
+    /// fails with [`Error::Conflict`] and writes nothing (no seq consumed, writer not fenced).
+    ///
+    /// The lock is held only for the checks and the commit, so you may compute the batch for
+    /// as long as you like (or across requests) between the read and this call. The preconditions
+    /// may name several keys, which makes a multi-key read-modify-write atomic. Only the
+    /// resulting absolute ops are logged; replicas never see the checks.
+    pub fn write_if(&self, batch: Batch, preconditions: &[Precondition]) -> Result<Seq> {
+        self.write_if_with(batch, preconditions, self.inner.cfg.write_concern)
+    }
+
+    /// Like [`write_if`](Self::write_if), with an explicit write concern; see
+    /// [`write_with`](Self::write_with).
+    pub fn write_if_with(
+        &self,
+        batch: Batch,
+        preconditions: &[Precondition],
+        concern: WriteConcern,
+    ) -> Result<Seq> {
+        self.inner
+            .write_if(batch, preconditions.to_vec(), concern)
+    }
+
+    /// Read-modify-write of one key, optimistically: reads the value and its `write_seq`
+    /// with no lock held, calls `f`, and commits what it returns with
+    /// [`write_if`](Self::write_if) so that it lands only if the key is unchanged. On
+    /// [`Error::Conflict`] it backs off and starts again, up to [`Retry::default`] attempts
+    /// (see [`update_with`](Self::update_with)). Concurrent updates therefore lose nothing,
+    /// and `f` never holds up other writers.
+    ///
+    /// `f` gets the current value (`None` if absent or expired) and its [`ValueMeta`], and
+    /// returns an [`Update`]: one absolute `Put` or `Delete`, or [`Update::Skip`] to write
+    /// nothing (then this returns `Ok(None)`, with no seq consumed). **`f` can run several
+    /// times**, so it must be a pure function of its argument: no side effects.
+    ///
+    /// Async: `f` and the backoff sleeps run on the calling task, and the commit is awaited
+    /// from the write pipeline, so no executor thread is held up (only a wait for replica
+    /// acknowledgements uses tokio's blocking pool). Needs a tokio runtime. A write already
+    /// queued still commits if the future is dropped.
+    /// After `Error::AckTimeout` the entry stays committed (see [`put`](Self::put)); that
+    /// error is returned, not retried.
+    pub async fn update<F>(&self, cf: &str, key: &[u8], f: F) -> Result<Option<Seq>>
+    where
+        F: FnMut(Option<(Vec<u8>, ValueMeta)>) -> Update,
+    {
+        self.update_with(cf, key, Retry::default(), f).await
+    }
+
+    /// Like [`update`](Self::update), with an explicit retry policy. Returns the last
+    /// `Error::Conflict` once `retry.max_attempts` attempts have all conflicted.
+    pub async fn update_with<F>(
+        &self,
+        cf: &str,
+        key: &[u8],
+        retry: Retry,
+        mut f: F,
+    ) -> Result<Option<Seq>>
+    where
+        F: FnMut(Option<(Vec<u8>, ValueMeta)>) -> Update,
+    {
+        let attempts = retry.max_attempts.max(1);
+        for attempt in 0..attempts {
+            let current = self.get_with_meta(cf, key)?;
+            let stamp = current.as_ref().map(|(_, m)| m.write_seq);
+            let mut batch = Batch::new();
+            match f(current) {
+                Update::Skip => return Ok(None),
+                Update::Put(v) => batch.put(cf, key, &v),
+                Update::PutWithTtl(v, ttl) => batch.put_with_ttl(cf, key, &v, ttl),
+                Update::Delete => batch.delete(cf, key),
+            };
+            let pre = vec![Precondition::unchanged(cf, key, stamp)];
+            let committed = self
+                .inner
+                .write_if_async(batch, pre, self.inner.cfg.write_concern)
+                .await;
+            match committed {
+                Ok(seq) => return Ok(Some(seq)),
+                Err(Error::Conflict { .. }) if attempt + 1 < attempts => {
+                    tokio::time::sleep(jittered_backoff(&retry, attempt)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("the last attempt returns")
     }
 
     /// Runs one reaper round now: logs `Delete`s for expired keys, in entries of at most
@@ -486,6 +696,9 @@ impl Master {
             Some(server) => server.shutdown().await,
             None => Ok(()),
         };
+        // Entries handed out by `*_nowait` and not yet flushed are committed first.
+        let inner = self.inner.clone();
+        let _ = tokio::task::spawn_blocking(move || inner.wait_idle()).await;
         self.inner.shutdown_tx.send_replace(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
@@ -498,8 +711,22 @@ impl Master {
     }
 }
 
+#[cfg(test)]
+impl Master {
+    /// Waits until neither write pipeline thread holds the database, for tests that count
+    /// references to it.
+    pub(crate) async fn wait_pipeline_released(&self) {
+        while self.inner.pipe.lock().holders > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+}
+
 impl Drop for Master {
     fn drop(&mut self) {
+        // Entries handed out and not yet flushed are committed, and the pipeline threads let
+        // go of the database, before this returns.
+        self.inner.close_pipeline();
         self.inner.shutdown_tx.send_replace(true);
     }
 }
@@ -564,8 +791,7 @@ impl std::error::Error for DemoteRefused {
 
 impl ReadApi for Master {
     fn get_with_meta(&self, cf: &str, key: &[u8]) -> Result<Option<(Vec<u8>, ValueMeta)>> {
-        let cf = self.inner.store.live_cf(cf)?;
-        self.inner.store.live_ctx(self.inner.now_ms()).get(&cf, key)
+        self.inner.get_with_meta(cf, key)
     }
 
     fn multi_get(&self, cf: &str, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
@@ -628,3 +854,73 @@ const _: () = {
     let _ = assert::<Master>;
     let _ = assert::<ReadSnapshot>;
 };
+
+impl Inner {
+    /// The current value of `key` and its metadata; expired counts as absent.
+    fn get_with_meta(&self, cf: &str, key: &[u8]) -> Result<Option<(Vec<u8>, ValueMeta)>> {
+        let cf = self.store.live_cf(cf)?;
+        self.store.live_ctx(self.now_ms()).get(&cf, key)
+    }
+
+    /// `Master::write_if_with`: queued for group commit with its preconditions, which the
+    /// committer checks under the writer lock (also against earlier entries of its group).
+    fn write_if(
+        &self,
+        batch: Batch,
+        preconditions: Vec<Precondition>,
+        concern: WriteConcern,
+    ) -> Result<Seq> {
+        self.commit_request(
+            &concern,
+            preconditions,
+            Box::new(move |ts| Ok(batch.into_ops(ts))),
+        )
+    }
+
+    /// Like [`write_if`](Self::write_if), awaiting the group commit instead of blocking. Only
+    /// the wait for replica acknowledgements (if the concern asks for any) runs on the
+    /// blocking pool.
+    async fn write_if_async(
+        self: &Arc<Self>,
+        batch: Batch,
+        preconditions: Vec<Precondition>,
+        concern: WriteConcern,
+    ) -> Result<Seq> {
+        let build = Box::new(move |ts| Ok(batch.into_ops(ts)));
+        let seq = self.submit_async(preconditions, build, &concern).await?;
+        if concern.min_insync_replicas == 0 {
+            return Ok(seq);
+        }
+        let this = self.clone();
+        match tokio::task::spawn_blocking(move || this.await_acks(&concern, seq)).await {
+            Ok(r) => r,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(Error::Io(std::io::Error::other(e))),
+        }
+    }
+}
+
+/// A random duration in `[0, min(max_backoff, base * 2^attempt)]`. The randomness only has to
+/// de-synchronise competing threads, so a clock-seeded xorshift is enough.
+fn jittered_backoff(r: &Retry, attempt: u32) -> Duration {
+    let cap = r
+        .base
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(r.max_backoff);
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9E37_79B9, |d| d.subsec_nanos() as u64)
+        ^ (u64::from(attempt) << 32)
+        ^ {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::thread::current().id().hash(&mut h);
+            h.finish()
+        };
+    x |= 1; // xorshift must not start at zero
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    let nanos = u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX).max(1);
+    Duration::from_nanos(x % nanos)
+}

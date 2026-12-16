@@ -2290,3 +2290,161 @@ async fn a_repair_target_mid_batch_ends_the_group_there() {
     assert!(d.verify_now(VerifyMode::Full).await.unwrap().is_clean());
     scenario.teardown();
 }
+
+/// A flush that fails on the disk: every handle that was not confirmed yet reports the cause,
+/// the one that was confirmed still answers `Ok`, later writes are refused, and after a reopen
+/// the log ends exactly at the last confirmed entry, with no gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_flush_fails_every_unconfirmed_handle_with_its_cause() {
+    let (_serial, scenario) = serial().await;
+    let c = Cluster::new();
+    let m = c.master("a").await;
+    m.create_cf(CfSpec::new("c")).unwrap();
+    let confirmed = m.put_nowait("c", b"ok", b"1").unwrap();
+    confirmed.wait().unwrap();
+
+    // From here on every flush fails, as a full disk would.
+    fail::cfg("master-group-commit", "return").unwrap();
+    let mut handles = Vec::new();
+    for i in 0..200u32 {
+        match m.put_nowait("c", format!("lost{i}").as_bytes(), b"v") {
+            Ok(h) => handles.push(h),
+            // Once the failure is known, new writes are refused at the call.
+            Err(e) => assert!(matches!(e, Error::WriterFenced), "{e:?}"),
+        }
+    }
+    assert!(
+        !handles.is_empty(),
+        "some were handed out before the failure showed"
+    );
+    for h in &handles {
+        match h.wait() {
+            Err(Error::CommitFailed(cause)) => {
+                assert!(cause.contains("master-group-commit"), "{cause}")
+            }
+            other => panic!("an unconfirmed write must report the commit failure: {other:?}"),
+        }
+        assert!(matches!(h.wait_async().await, Err(Error::CommitFailed(_))));
+    }
+    // Many threads waiting on clones of one handle all get the same answer.
+    let shared = handles.last().unwrap().clone();
+    let answers: Vec<_> = (0..8)
+        .map(|_| {
+            let h = shared.clone();
+            std::thread::spawn(move || h.wait().map_err(|e| e.to_string()))
+        })
+        .collect();
+    let answers: Vec<_> = answers.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(answers.iter().all(Result::is_err), "{answers:?}");
+    assert!(answers.windows(2).all(|w| w[0] == w[1]), "{answers:?}");
+    // The entry that was confirmed before the failure is still confirmed.
+    confirmed.wait().unwrap();
+    // The writer is fenced: every kind of write is refused.
+    assert!(matches!(m.put("c", b"x", b"1"), Err(Error::WriterFenced)));
+    assert!(matches!(
+        m.put_nowait("c", b"x", b"1"),
+        Err(Error::WriterFenced)
+    ));
+    fail::remove("master-group-commit");
+    let last = confirmed.seq();
+    m.shutdown().await.unwrap();
+
+    // After the reopen the log ends at the confirmed entry and continues without a gap.
+    let m = c.master("a").await;
+    assert_eq!(m.last_seq(), last);
+    assert_eq!(m.get("c", b"ok").unwrap().unwrap(), b"1");
+    assert!(m.get("c", b"lost0").unwrap().is_none());
+    assert_eq!(m.put("c", b"again", b"2").unwrap(), last + 1);
+    scenario.teardown();
+}
+
+/// Every operation on a master whose pipeline thread died returns an error, none hangs, and
+/// the database opens again.
+async fn pipeline_panic_fails_everything(point: &str) {
+    let c = Cluster::new();
+    let m = std::sync::Arc::new(c.master("a").await);
+    m.create_cf(CfSpec::new("c")).unwrap();
+    let confirmed = m.put_nowait("c", b"ok", b"1").unwrap();
+    confirmed.wait().unwrap();
+
+    fail::cfg(point, "panic").unwrap();
+    let worker = m.clone();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::task::spawn_blocking(move || {
+            // The write that hits the panic, then every kind of operation after it.
+            let mut errors = Vec::new();
+            match worker.put_nowait("c", b"first", b"v") {
+                Ok(h) => errors.push(h.wait().map(drop)),
+                Err(e) => errors.push(Err(e)),
+            }
+            errors.push(worker.put("c", b"second", b"v").map(drop));
+            errors.push(worker.put_nowait("c", b"third", b"v").map(drop));
+            errors.push(worker.delete("c", b"ok").map(drop));
+            errors.push(worker.create_cf(CfSpec::new("d")).map(drop));
+            errors.push(worker.bump_epoch().map(drop));
+            errors
+        }),
+    )
+    .await
+    .expect("nothing may hang after a pipeline thread died")
+    .unwrap();
+    fail::remove(point);
+    assert!(outcome.iter().all(Result::is_err), "{point}: {outcome:?}");
+    confirmed.wait().unwrap();
+
+    let m = std::sync::Arc::into_inner(m).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), m.shutdown())
+        .await
+        .expect("shutdown must not hang")
+        .ok();
+    let m = c.master("a").await;
+    assert_eq!(m.get("c", b"ok").unwrap().unwrap(), b"1");
+    m.put("c", b"again", b"2").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flusher_panic_fails_every_operation_instead_of_hanging() {
+    let (_serial, scenario) = serial().await;
+    pipeline_panic_fails_everything("master-group-commit").await;
+    scenario.teardown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preparer_panic_fails_every_operation_instead_of_hanging() {
+    let (_serial, scenario) = serial().await;
+    pipeline_panic_fails_everything("master-prepare").await;
+    scenario.teardown();
+}
+
+/// `drop(master)` closes the database before it returns, even while a pipeline thread is
+/// still finishing the round that answered the caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_master_can_be_reopened_at_once() {
+    let (_serial, scenario) = serial().await;
+    let c = Cluster::new();
+    let m = c.master("a").await;
+    m.create_cf(CfSpec::new("c")).unwrap();
+    drop(m);
+    fail::cfg("master-pipeline-before-release", "sleep(200)").unwrap();
+    // A CF change and a refused write are answered by the preparer while it still works; a
+    // waited and an unwaited write go through the flusher too.
+    for case in 0..4 {
+        let m = c.master("a").await;
+        match case {
+            0 => {
+                m.create_cf(CfSpec::new("e")).unwrap();
+            }
+            1 => assert!(m.put("missing", b"k", b"v").is_err()),
+            2 => {
+                m.put("c", b"k", b"v").unwrap();
+            }
+            _ => drop(m.put_nowait("c", b"k", b"v").unwrap()),
+        }
+        drop(m);
+        // `c.master` panics if the directory is still locked.
+        drop(c.master("a").await);
+    }
+    fail::remove("master-pipeline-before-release");
+    scenario.teardown();
+}

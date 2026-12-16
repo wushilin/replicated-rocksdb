@@ -728,6 +728,7 @@ Only the master enforces `max_entry_bytes`, at write time. Replicas accept and f
 
 - **Confidentiality.** `Bootstrap` and `Tail` carry every key and value. Without TLS they are exposed to anyone on the network path. Plaintext SHOULD be limited to loopback.
 - **Authorisation scope.** A credential that can call `Bootstrap`, or `VerifyRange` with `FetchKeys` or `FetchRange`, can read the whole database. Deployments SHOULD issue replication credentials only to replica nodes and SHOULD NOT reuse them elsewhere.
+- **Transport options.** The gRPC protocol is the same over TLS, over plaintext and over the crate's `secure` transport (DESIGN.md §14.1: a Noise handshake with a shared cluster key, then framed ChaCha20-Poly1305). The transport is chosen by configuration and is not negotiated, so `PROTOCOL_VERSION` is unaffected.
 - **Tokens.** Tokens MUST be compared in constant time, and MUST NOT be logged or included in error details. Support at least two concurrently valid tokens so they can be rotated without downtime.
 - **Node ids are not credentials.** `client_id`, `server_id` and `upstream_chain` are self-asserted. They are used for loop detection and diagnostics only.
 - **Integrity.** CRC-32C protects against accidental corruption only. Against active tampering, rely on TLS. The BLAKE3 digests detect divergence between honest nodes. They do not authenticate the data.

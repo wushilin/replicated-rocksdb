@@ -26,6 +26,10 @@ async-trait = "0.1.92"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 fail = { version = "0.5.1", optional = true }
+snow = { version = "0.10.0", features = ["ring-accelerated"] }
+tower = { version = "0.5", features = ["util"] }
+getrandom = "0.3"
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 
 [features]
 failpoints = ["dep:fail", "fail/failpoints"]

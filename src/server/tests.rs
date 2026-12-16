@@ -669,6 +669,8 @@ async fn shutdown_with_unread_streams_releases_the_database() {
     // A Tail that never sends `start`: its handler holds the source while it waits. It is
     // opened first, while nothing else holds the source: a Tail producer also clones the
     // source for each blocking log read, so with streams open the count is not quiescent.
+    // The write threads may still hold the source for a moment after the last `put` returned.
+    m.wait_pipeline_released().await;
     let base = Arc::strong_count(&m.log_source());
     let (_silent_tx, silent_rx) = tokio::sync::mpsc::channel::<pb::TailClientMessage>(1);
     let mut c2 = c.clone();
