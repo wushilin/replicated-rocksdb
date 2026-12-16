@@ -228,6 +228,11 @@ async fn repoint_to_a_stale_master_keeps_retrying() {
     // The reopened old master starts an epoch of its own, numbered 2 like B's (another nonce:
     // that would be DIVERGED). B moves on to epoch 3, so the old master is behind: STALE_EPOCH.
     b.bump_epoch().unwrap();
+    // A bump writes no entry, so converging on the seq does not show that C has learned it.
+    wait_until("c follows epoch 3", || {
+        cn.status().origin_identity == Some(b.identity())
+    })
+    .await;
     assert_converged(&b, &[("c", &cn)]).await;
 
     let mut a_cfg = a_cfg;
